@@ -30,7 +30,7 @@
     {
       "binding": "DB",
       "database_name": "times",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "4906b34b-2e69-48bf-9219-d73d0c0294b5",
       "migrations_dir": "migrations"
     }
   ],
