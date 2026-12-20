@@ -118,6 +118,14 @@ npm audit --audit-level=moderate
 - [Security & Threat Model (`docs/security.md`)](./docs/security.md)
 - [Agent Skill (`apps/web/static/SKILL.md`)](./apps/web/static/SKILL.md)
 
+## Feedback & Feature Requests
+
+Both humans and AI agents can submit bug reports or feature requests through the unified intake (please do not include personal data, secrets, or credentials):
+
+- Guide & API spec: https://kan.2-38.com/en/feedback
+- Agent skill: https://kan.2-38.com/SKILL.md
+- Public MCP: `https://kan.2-38.com/mcp` (`get_feedback_challenge` → `submit_feedback` with `project: "kandotrun/times"`)
+
 ## License
 
 [MIT](./LICENSE)
