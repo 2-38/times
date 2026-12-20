@@ -73,6 +73,7 @@ export interface Messages {
   fileTooLargeToast: (name: string, maxLabel: string) => string;
   maxCharsToast: (max: number) => string;
   pastedFilesToast: (count: number) => string;
+  uploadingProgressToast: (done: number, total: number) => string;
   sharedLoadedToast: string;
   recoveryModalTitle: string;
   recoveryModalDescPrf: string;
@@ -172,6 +173,7 @@ const JA: Messages = {
   fileTooLargeToast: (name, maxLabel) => `${name} は上限 (${maxLabel}) を超えています`,
   maxCharsToast: (max) => `本文は最大 ${max} 文字までです`,
   pastedFilesToast: (count) => `${count} 件のファイルを添付欄に追加しました`,
+  uploadingProgressToast: (done, total) => `暗号化アップロード中… (${done}/${total})`,
   sharedLoadedToast: "共有内容を入力欄に読み込みました",
   recoveryModalTitle: "復旧キーを控えてください",
   recoveryModalDescPrf:
@@ -275,6 +277,7 @@ const EN: Messages = {
   fileTooLargeToast: (name, maxLabel) => `${name} exceeds limit (${maxLabel})`,
   maxCharsToast: (max) => `Text limit is ${max} characters`,
   pastedFilesToast: (count) => `Added ${count} file(s) to composer`,
+  uploadingProgressToast: (done, total) => `Encrypting & uploading… (${done}/${total})`,
   sharedLoadedToast: "Loaded shared content into composer",
   recoveryModalTitle: "Save your recovery key",
   recoveryModalDescPrf:

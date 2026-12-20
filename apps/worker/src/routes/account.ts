@@ -1,5 +1,6 @@
 /**
- * Account deletion route — immediate physical deletion of all D1 rows and R2 ciphertexts.
+ * Account deletion route — immediate physical deletion of all D1 rows and R2 ciphertexts
+ * (both single-blob and chunked attachments).
  */
 
 import { Hono } from "hono";
@@ -22,17 +23,23 @@ accountRoutes.delete("/account", async (c) => {
   assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
   requireStepUp(auth);
 
-  const [usage, attachments] = await Promise.all([
+  const [usage, attachments, chunks] = await Promise.all([
     c.env.DB.prepare(`SELECT used_bytes FROM storage_usage WHERE account_id = ?1`)
       .bind(auth.accountId)
       .first<{ used_bytes: number }>(),
     c.env.DB.prepare(`SELECT object_key FROM attachments WHERE account_id = ?1`)
       .bind(auth.accountId)
       .all<{ object_key: string }>(),
+    c.env.DB.prepare(`SELECT object_key FROM attachment_chunks WHERE account_id = ?1`)
+      .bind(auth.accountId)
+      .all<{ object_key: string }>(),
   ]);
 
   const releasedBytes = usage?.used_bytes ?? 0;
-  const objectKeys = (attachments.results ?? []).map((r) => r.object_key);
+  const objectKeys = [
+    ...(attachments.results ?? []).map((r) => r.object_key),
+    ...(chunks.results ?? []).map((r) => r.object_key),
+  ];
 
   await c.env.DB.batch([
     c.env.DB.prepare(`DELETE FROM accounts WHERE id = ?1`).bind(auth.accountId),

@@ -300,6 +300,38 @@ export const api = {
     }
   },
 
+  async uploadAttachmentChunk(
+    attachmentId: string,
+    itemId: string,
+    chunkIndex: number,
+    chunkCount: number,
+    ciphertext: Uint8Array,
+  ): Promise<void> {
+    const res = await fetch(
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/chunks/${chunkIndex}?itemId=${encodeURIComponent(itemId)}&chunkCount=${chunkCount}`,
+      {
+        method: "PUT",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-times-request": "1",
+        },
+        body: ciphertext as BodyInit,
+      },
+    );
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string };
+      };
+      throw new ApiClientError(
+        res.status,
+        data.error?.code ?? "UPLOAD_FAILED",
+        data.error?.message ?? `HTTP ${res.status}`,
+      );
+    }
+  },
+
   async downloadAttachment(attachmentId: string): Promise<Uint8Array> {
     const res = await fetch(`/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
       method: "GET",
@@ -307,6 +339,22 @@ export const api = {
       cache: "no-store",
       headers: { "x-times-request": "1" },
     });
+    if (!res.ok) {
+      throw new ApiClientError(res.status, "DOWNLOAD_FAILED", `HTTP ${res.status}`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  },
+
+  async downloadAttachmentChunk(attachmentId: string, chunkIndex: number): Promise<Uint8Array> {
+    const res = await fetch(
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/chunks/${chunkIndex}`,
+      {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "x-times-request": "1" },
+      },
+    );
     if (!res.ok) {
       throw new ApiClientError(res.status, "DOWNLOAD_FAILED", `HTTP ${res.status}`);
     }

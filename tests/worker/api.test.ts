@@ -5,6 +5,7 @@ import { runMaintenance } from "../../apps/worker/src/maintenance.ts";
 import type { Env } from "../../apps/worker/src/types.ts";
 import {
   encryptAttachment,
+  encryptAttachmentChunk,
   encryptItemBody,
   randomBytes,
   sha256,
@@ -431,5 +432,156 @@ describe("CSRF protection, daily HMAC rate limiting, zero plaintext in D1/R2, qu
     expect(res.status).toBe(429);
     // Reference sha256 to keep unused import clean if needed
     expect((await sha256(new Uint8Array([1]))).byteLength).toBe(32);
+  });
+
+  it("handles multi-chunk encrypted attachments (up to 100 MiB design), rejects incomplete commits, and physically deletes all chunks", async () => {
+    const { accountId, vmk, cookie } = await createSeededAccount({
+      maxBytes: 5 * 1024 * 1024 * 1024,
+      maxItems: 50,
+    });
+    const itemId = crypto.randomUUID();
+    const attachmentId = crypto.randomUUID();
+    const dek = randomBytes(32);
+    const noncePrefix = randomBytes(8);
+    const ctx = { origin: ORIGIN, accountId, itemId, version: 1 };
+
+    const c0Plain = new TextEncoder().encode("CHUNK_0_BINARY_DATA_A");
+    const c1Plain = new TextEncoder().encode("CHUNK_1_BINARY_DATA_B");
+    const totalPlainBytes = c0Plain.byteLength + c1Plain.byteLength;
+
+    const c0Cipher = await encryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId,
+      noncePrefix,
+      chunkIndex: 0,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkPlain: c0Plain,
+    });
+    const c1Cipher = await encryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId,
+      noncePrefix,
+      chunkIndex: 1,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkPlain: c1Plain,
+    });
+
+    // Upload chunk 0 only -> item commit must be rejected as incomplete
+    const put0 = await SELF.fetch(
+      `${ORIGIN}/api/v1/attachments/${attachmentId}/chunks/0?itemId=${itemId}&chunkCount=2`,
+      {
+        method: "PUT",
+        headers: {
+          cookie,
+          origin: ORIGIN,
+          "x-times-request": "1",
+          "content-type": "application/octet-stream",
+          "cf-connecting-ip": "203.0.113.90",
+        },
+        body: c0Cipher,
+      },
+    );
+    expect(put0.status).toBe(201);
+
+    const wrappedDek = await wrapItemDek(vmk, dek, ctx);
+    const bodyEnc = await encryptItemBody(
+      dek,
+      {
+        v: 1,
+        text: "chunked attachment item",
+        attachments: [
+          {
+            attachmentId,
+            name: "big-video.bin",
+            mime: "application/octet-stream",
+            plainBytes: totalPlainBytes,
+            nonce: toBase64Url(noncePrefix),
+            chunkBytes: 4 * 1024 * 1024,
+            chunkCount: 2,
+          },
+        ],
+      },
+      ctx,
+    );
+    const itemPayload = JSON.stringify({
+      id: itemId,
+      formatVersion: 1,
+      keyVersion: 1,
+      dekNonce: toBase64Url(wrappedDek.nonce),
+      wrappedDek: toBase64Url(wrappedDek.wrappedDek),
+      bodyNonce: toBase64Url(bodyEnc.nonce),
+      bodyCiphertext: toBase64Url(bodyEnc.ciphertext),
+      attachmentIds: [attachmentId],
+    });
+
+    const incompleteRes = await SELF.fetch(`${ORIGIN}/api/v1/items`, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: ORIGIN,
+        "x-times-request": "1",
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.90",
+      },
+      body: itemPayload,
+    });
+    expect(incompleteRes.status).toBe(400);
+
+    // Upload chunk 1 -> item commit succeeds
+    const put1 = await SELF.fetch(
+      `${ORIGIN}/api/v1/attachments/${attachmentId}/chunks/1?itemId=${itemId}&chunkCount=2`,
+      {
+        method: "PUT",
+        headers: {
+          cookie,
+          origin: ORIGIN,
+          "x-times-request": "1",
+          "content-type": "application/octet-stream",
+          "cf-connecting-ip": "203.0.113.90",
+        },
+        body: c1Cipher,
+      },
+    );
+    expect(put1.status).toBe(201);
+
+    const commitRes = await SELF.fetch(`${ORIGIN}/api/v1/items`, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: ORIGIN,
+        "x-times-request": "1",
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.90",
+      },
+      body: itemPayload,
+    });
+    expect(commitRes.status).toBe(201);
+
+    // Download both chunks and confirm exact ciphertext roundtrip
+    const get0 = await SELF.fetch(`${ORIGIN}/api/v1/attachments/${attachmentId}/chunks/0`, {
+      headers: { cookie, "x-times-request": "1" },
+    });
+    expect(get0.status).toBe(200);
+    expect(new Uint8Array(await get0.arrayBuffer())).toEqual(c0Cipher);
+
+    const get1 = await SELF.fetch(`${ORIGIN}/api/v1/attachments/${attachmentId}/chunks/1`, {
+      headers: { cookie, "x-times-request": "1" },
+    });
+    expect(get1.status).toBe(200);
+    expect(new Uint8Array(await get1.arrayBuffer())).toEqual(c1Cipher);
+
+    // Deleting item physically removes BOTH chunk objects from R2
+    const delRes = await SELF.fetch(`${ORIGIN}/api/v1/items/${itemId}`, {
+      method: "DELETE",
+      headers: { cookie, origin: ORIGIN, "x-times-request": "1" },
+    });
+    expect(delRes.status).toBe(200);
+
+    expect(await testEnv.MEDIA.get(`acc/${accountId}/att/${attachmentId}/c/0`)).toBeNull();
+    expect(await testEnv.MEDIA.get(`acc/${accountId}/att/${attachmentId}/c/1`)).toBeNull();
   });
 });

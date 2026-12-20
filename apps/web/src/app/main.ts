@@ -97,9 +97,30 @@ let toastTimer: number | null = null;
 let pendingLinkCode: string | null = null;
 let pendingShareToken: string | null = null;
 let pollTimer: number | null = null;
+let pinToBottom = true;
+let programmaticScrollUntil = 0;
 
 const objectUrls = new Map<string, string>();
 const decryptedBlobs = new Map<string, Blob>();
+
+function isNearBottom(thresholdPx = 80): boolean {
+  const doc = document.documentElement;
+  return doc.scrollHeight - (window.scrollY + window.innerHeight) <= thresholdPx;
+}
+
+function scrollToBottomNow(): void {
+  if (appEl.hidden) return;
+  programmaticScrollUntil = Date.now() + 200;
+  const apply = () => {
+    const doc = document.documentElement;
+    window.scrollTo({ top: Math.max(0, doc.scrollHeight - window.innerHeight), behavior: "instant" });
+  };
+  apply();
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
 
 function applyStaticLocale(): void {
   const m = t();
@@ -434,6 +455,7 @@ async function enterUnlockedApp(activeVault: VaultState): Promise<void> {
   vault?.clear();
   vault = activeVault;
   items = [];
+  pinToBottom = true;
   revokeAllObjectUrls();
   gateEl.hidden = true;
   appEl.hidden = false;
@@ -463,6 +485,9 @@ async function enterUnlockedApp(activeVault: VaultState): Promise<void> {
 async function refreshTimeline(options: { scrollToBottom: boolean; before?: number }): Promise<void> {
   if (!vault) return;
   try {
+    const prevScrollHeight = document.documentElement.scrollHeight;
+    const prevLastId = items[items.length - 1]?.id ?? null;
+
     const res = await api.listItems({ limit: 50, before: options.before });
     const decrypted: DecryptedItem[] = [];
     for (const dto of res.items) {
@@ -474,35 +499,47 @@ async function refreshTimeline(options: { scrollToBottom: boolean; before?: numb
     }
 
     if (options.before) {
+      pinToBottom = false;
       const existingIds = new Set(items.map((i) => i.id));
       const older = decrypted.reverse().filter((i) => !existingIds.has(i.id));
       items = [...older, ...items];
       hasMoreOlder = res.items.length === 50;
-    } else {
-      const incoming = decrypted.reverse();
-      const map = new Map<string, DecryptedItem>();
-      for (const item of items) map.set(item.id, item);
-      for (const item of incoming) map.set(item.id, item);
-      if (incoming.length > 0 || res.items.length === 0) {
-        const latestIds = new Set(incoming.map((i) => i.id));
-        const oldestFetchedTime = incoming[0]?.createdAt ?? 0;
-        for (const [id, existing] of map.entries()) {
-          if (existing.createdAt >= oldestFetchedTime && !latestIds.has(id)) {
-            map.delete(id);
-          }
+      renderTimeline();
+      const delta = document.documentElement.scrollHeight - prevScrollHeight;
+      if (delta > 0) {
+        programmaticScrollUntil = Date.now() + 200;
+        window.scrollBy(0, delta);
+      }
+      return;
+    }
+
+    const incoming = decrypted.reverse();
+    const map = new Map<string, DecryptedItem>();
+    for (const item of items) map.set(item.id, item);
+    for (const item of incoming) map.set(item.id, item);
+    if (incoming.length > 0 || res.items.length === 0) {
+      const latestIds = new Set(incoming.map((i) => i.id));
+      const oldestFetchedTime = incoming[0]?.createdAt ?? 0;
+      for (const [id, existing] of map.entries()) {
+        if (existing.createdAt >= oldestFetchedTime && !latestIds.has(id)) {
+          map.delete(id);
         }
       }
-      items = Array.from(map.values()).sort(
-        (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-      );
-      if (items.length <= 50) {
-        hasMoreOlder = res.items.length === 50;
-      }
+    }
+    items = Array.from(map.values()).sort(
+      (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+    );
+    if (items.length <= 50) {
+      hasMoreOlder = res.items.length === 50;
     }
 
     renderTimeline();
+    const nextLastId = items[items.length - 1]?.id ?? null;
     if (options.scrollToBottom) {
-      window.scrollTo({ top: document.documentElement.scrollHeight });
+      pinToBottom = true;
+      scrollToBottomNow();
+    } else if (pinToBottom && nextLastId !== prevLastId) {
+      scrollToBottomNow();
     }
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 401) {
@@ -590,6 +627,9 @@ function buildItemElement(item: DecryptedItem): HTMLLIElement {
         img.className = "att-image";
         img.alt = att.name;
         img.loading = "lazy";
+        img.addEventListener("load", () => {
+          if (pinToBottom) scrollToBottomNow();
+        });
 
         const cachedUrl = objectUrls.get(att.attachmentId);
         if (cachedUrl) {
@@ -651,9 +691,12 @@ async function loadAttachmentBlob(
   const cached = decryptedBlobs.get(att.attachmentId);
   if (cached) return cached;
   try {
-    const cipher = await api.downloadAttachment(att.attachmentId);
-    const plain = await vault.decryptAttachmentBytes(item, att, cipher);
-    const blob = new Blob([plain as BlobPart], { type: att.mime || "application/octet-stream" });
+    const blob = await vault.decryptAttachmentToBlob(
+      item,
+      att,
+      (id) => api.downloadAttachment(id),
+      (id, idx) => api.downloadAttachmentChunk(id, idx),
+    );
     decryptedBlobs.set(att.attachmentId, blob);
     return blob;
   } catch {
@@ -800,11 +843,14 @@ async function handleSend(): Promise<void> {
   sendBtn.disabled = true;
   try {
     const filesToSend = stagedFiles.slice();
-    const prepared = await vault.encryptNewItem(text, filesToSend);
-
-    for (const att of prepared.encryptedAttachments) {
-      await api.uploadAttachment(att.attachmentId, prepared.itemId, att.ciphertext);
-    }
+    const prepared = await vault.encryptAndUploadNewItem(text, filesToSend, {
+      uploadSingle: (attId, itemId, cipher) => api.uploadAttachment(attId, itemId, cipher),
+      uploadChunk: (attId, itemId, idx, count, cipher) =>
+        api.uploadAttachmentChunk(attId, itemId, idx, count, cipher),
+      onProgress: (done, total) => {
+        if (total > 1) showToast(t().uploadingProgressToast(done, total));
+      },
+    });
 
     const created = await api.createItem(prepared.bodyEnvelope);
 
@@ -821,8 +867,9 @@ async function handleSend(): Promise<void> {
     syncComposerRows();
     stagedFiles = [];
     renderStagedFiles();
+    pinToBottom = true;
     renderTimeline();
-    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" });
+    scrollToBottomNow();
   } catch (error) {
     showToast(friendlyError(error));
   } finally {
@@ -1355,6 +1402,26 @@ document.addEventListener("keydown", (event) => {
     toggleSearch(searchBarEl.hidden);
   }
 });
+
+// Track user scroll intent: stay pinned to newest bottom item unless user scrolled up
+window.addEventListener(
+  "scroll",
+  () => {
+    if (appEl.hidden || Date.now() < programmaticScrollUntil) return;
+    pinToBottom = isNearBottom(80);
+  },
+  { passive: true },
+);
+
+// Follow timeline height growth (e.g., async decrypted images painting) only while pinned to bottom
+if (typeof ResizeObserver !== "undefined") {
+  const observer = new ResizeObserver(() => {
+    if (pinToBottom && !appEl.hidden && items.length > 0) {
+      scrollToBottomNow();
+    }
+  });
+  observer.observe(timelineEl);
+}
 
 window.addEventListener("pagehide", () => {
   revokeAllObjectUrls();

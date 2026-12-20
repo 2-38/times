@@ -30,9 +30,10 @@
    - 投稿ごとにランダム `itemId`（UUIDv4）とランダム 256-bit `DEK` を生成。
    - `DEK` ラップ: `AES-256-GCM(VMK, dekNonce12, DEK, Encode("times/v1/item", origin, accountId16, itemId16, "dek", 1))`
    - 本文ペイロード（`{ v: 1, text, attachments: [{ attachmentId, name, mime, plainBytes, nonce }] }`）: `AES-256-GCM(DEK, bodyNonce12, utf8(json), Encode("times/v1/item", origin, accountId16, itemId16, "body", 1))`
-   - 添付ファイル（各 `attachmentId` ごと）:
+   - 添付ファイル（各 `attachmentId` ごと、最大 100 MiB / 1 ファイル、アカウント上限 5 GiB）:
      - `attKey = HKDF-SHA256(DEK, attachmentId16, Encode("times/v1/attachment-key", origin, accountId16, itemId16, 1), 32)`
-     - `AES-256-GCM(attKey, attNonce12, plainBytes, Encode("times/v1/item", origin, accountId16, itemId16, "attachment", 1, attachmentId16))`
+     - 4 MiB 以下は単一暗号文（`AES-256-GCM(attKey, attNonce12, plainBytes, Encode("times/v1/item", origin, accountId16, itemId16, "attachment", 1, attachmentId16))`）。
+     - 4 MiB 超〜100 MiB は 4 MiB 単位のチャンク分割暗号化（`nonce12 = noncePrefix8 || uint32BE(chunkIndex)`、`AAD = Encode("times/v1/item", origin, accountId16, itemId16, "attachment-chunk", 1, attachmentId16, chunkIndex, chunkCount, totalPlainBytes, chunkPlainBytes)`）で分割アップロードし、Cloudflare Workers 単一ボディ上限を回避します。
 5. **画像 EXIF 自動剥離**:
    - JPEG（`APP1..APP15`, `COM` 除去）、PNG（`eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME` 除去）、WebP（`EXIF`, `XMP ` 除去および `VP8X` フラグ解除）を暗号化前に端末側で自動実行します。
 

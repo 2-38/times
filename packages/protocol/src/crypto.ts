@@ -14,7 +14,13 @@
 
 import { fromBase64Url, toBase64Url } from "./base64url.ts";
 import { bytesToUuid, encode, utf8, utf8Decode, uuidToBytes } from "./encode.ts";
-import { FORMAT_VERSION, KEY_BYTES, NONCE_BYTES, TAG_BYTES } from "./limits.ts";
+import {
+  FORMAT_VERSION,
+  KEY_BYTES,
+  NONCE_BYTES,
+  NONCE_PREFIX_BYTES,
+  TAG_BYTES,
+} from "./limits.ts";
 
 export async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
@@ -313,7 +319,12 @@ export interface AttachmentMeta {
   name: string;
   mime: string;
   plainBytes: number;
-  nonce: string; // base64url 12 bytes
+  /** base64url: 12B nonce for single-blob (chunkCount omitted), or 8B noncePrefix when chunked. */
+  nonce: string;
+  /** Present for chunked attachments (> 4 MiB): plaintext chunk size in bytes. */
+  chunkBytes?: number;
+  /** Present for chunked attachments (> 4 MiB): total number of chunks. */
+  chunkCount?: number;
 }
 
 export interface ItemPayloadV1 {
@@ -463,6 +474,93 @@ export async function decryptAttachment(
   const attKey = await deriveAttachmentKey(dek, ctx, attachmentId);
   const aad = itemAad(ctx, "attachment", attachmentId);
   return aesGcmDecrypt(attKey, nonce, ciphertext, aad);
+}
+
+/** Builds a unique 12-byte GCM nonce from an 8-byte prefix and uint32 BE chunk index. */
+export function attachmentChunkNonce(noncePrefix: Uint8Array, chunkIndex: number): Uint8Array {
+  if (noncePrefix.byteLength !== NONCE_PREFIX_BYTES) {
+    throw new RangeError("attachmentChunkNonce: noncePrefix must be 8 bytes");
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new RangeError("attachmentChunkNonce: invalid chunkIndex");
+  }
+  const out = new Uint8Array(NONCE_BYTES);
+  out.set(noncePrefix, 0);
+  new DataView(out.buffer).setUint32(8, chunkIndex, false);
+  return out;
+}
+
+export function attachmentChunkAad(
+  ctx: ItemAadContext,
+  attachmentId: string,
+  chunkIndex: number,
+  chunkCount: number,
+  totalPlainBytes: number,
+  chunkPlainBytes: number,
+): Uint8Array {
+  return encode(
+    "times/v1/item",
+    ctx.origin,
+    uuidToBytes(ctx.accountId),
+    uuidToBytes(ctx.itemId),
+    "attachment-chunk",
+    ctx.version ?? FORMAT_VERSION,
+    uuidToBytes(attachmentId),
+    chunkIndex,
+    chunkCount,
+    totalPlainBytes,
+    chunkPlainBytes,
+  );
+}
+
+export async function encryptAttachmentChunk(params: {
+  dek: Uint8Array;
+  ctx: ItemAadContext;
+  attachmentId: string;
+  noncePrefix: Uint8Array;
+  chunkIndex: number;
+  chunkCount: number;
+  totalPlainBytes: number;
+  chunkPlain: Uint8Array;
+}): Promise<Uint8Array> {
+  const attKey = await deriveAttachmentKey(params.dek, params.ctx, params.attachmentId);
+  const nonce = attachmentChunkNonce(params.noncePrefix, params.chunkIndex);
+  const aad = attachmentChunkAad(
+    params.ctx,
+    params.attachmentId,
+    params.chunkIndex,
+    params.chunkCount,
+    params.totalPlainBytes,
+    params.chunkPlain.byteLength,
+  );
+  return aesGcmEncrypt(attKey, nonce, params.chunkPlain, aad);
+}
+
+export async function decryptAttachmentChunk(params: {
+  dek: Uint8Array;
+  ctx: ItemAadContext;
+  attachmentId: string;
+  noncePrefix: Uint8Array;
+  chunkIndex: number;
+  chunkCount: number;
+  totalPlainBytes: number;
+  chunkCipher: Uint8Array;
+}): Promise<Uint8Array> {
+  if (params.chunkCipher.byteLength < TAG_BYTES) {
+    throw new RangeError("chunk ciphertext shorter than tag");
+  }
+  const attKey = await deriveAttachmentKey(params.dek, params.ctx, params.attachmentId);
+  const nonce = attachmentChunkNonce(params.noncePrefix, params.chunkIndex);
+  const expectedPlainBytes = params.chunkCipher.byteLength - TAG_BYTES;
+  const aad = attachmentChunkAad(
+    params.ctx,
+    params.attachmentId,
+    params.chunkIndex,
+    params.chunkCount,
+    params.totalPlainBytes,
+    expectedPlainBytes,
+  );
+  return aesGcmDecrypt(attKey, nonce, params.chunkCipher, aad);
 }
 
 /* ------------------------------------------------------------------ */

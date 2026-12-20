@@ -120,13 +120,26 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await expect(imgItem.locator("img.att-image")).toBeVisible();
     await expect(imgItem.locator("img.att-image")).toHaveAttribute("src", /^blob:/);
 
+    // 3b. Attach a > 4 MiB file (5 MiB) to verify 4 MiB chunked encrypted upload & download (100 MiB path)
+    const bigPath = path.join(tmpDir, "big-5mib.bin");
+    const bigBytes = Buffer.alloc(5 * 1024 * 1024, 0x5a);
+    bigBytes.write("BIG_CHUNKED_START", 0);
+    bigBytes.write("BIG_CHUNKED_END", bigBytes.length - 16);
+    await fs.writeFile(bigPath, bigBytes);
+
+    await page.locator("#file-input").setInputFiles(bigPath);
+    await expect(page.locator("#staged-files")).toContainText("big-5mib.bin");
+    await page.locator("#composer-input").fill("大容量チャンク添付テスト");
+    await page.locator("#send-button").click();
+    await expect(page.locator(".item", { hasText: "大容量チャンク添付テスト" })).toBeVisible();
+
     // 4. Local decrypted incremental search via 「その他」 menu
     await page.locator("#more-button").click();
     await page.locator("#menu-search").click();
     await page.locator("#search-input").fill("画像つき");
     await expect(page.locator(".item")).toHaveCount(1);
     await page.locator("#search-close").click();
-    await expect(page.locator(".item")).toHaveCount(2);
+    await expect(page.locator(".item")).toHaveCount(3);
 
     // 5. Logout and re-login via Passkey PRF -> verify all items decrypt again
     await page.locator("#more-button").click();
@@ -135,7 +148,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
 
     await page.getByRole("button", { name: "パスキーで開く" }).click();
     await expect(page.locator("#app")).toBeVisible();
-    await expect(page.locator(".item")).toHaveCount(2);
+    await expect(page.locator(".item")).toHaveCount(3);
     await expect(page.locator(".item", { hasText: "最初のメモ" })).toBeVisible();
 
     // 6. Verify CLI `times verify` returns verified: true against local manifest
@@ -207,13 +220,28 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     expect(imgPost.status).toBe(0);
     const cliImgItemId = imgPost.stdout.trim();
 
-    // Reload browser & unlock with passkey PRF -> verify CLI posts decrypted in browser
+    // Reload browser & unlock with passkey PRF -> verify CLI posts decrypted in browser & latest visible at bottom
     await page.reload();
     await expect(page.locator("#gate")).toBeVisible();
     await page.getByRole("button", { name: "パスキーで開く" }).click();
     await expect(page.locator("#app")).toBeVisible();
     await expect(page.locator(".item", { hasText: "CLI からのパイプ投稿" })).toBeVisible();
     await expect(page.locator(".item", { hasText: "CLI 画像添付" })).toBeVisible();
+    await page.waitForTimeout(200);
+    const desktopBottomRect = await page.evaluate(() => {
+      const last = document.querySelector("#timeline .item:last-child");
+      const r = last ? last.getBoundingClientRect() : null;
+      return {
+        top: r?.top ?? -1,
+        bottom: r?.bottom ?? -1,
+        innerHeight: window.innerHeight,
+        distanceFromBottom:
+          document.documentElement.scrollHeight - (window.scrollY + window.innerHeight),
+      };
+    });
+    expect(desktopBottomRect.distanceFromBottom).toBeLessThanOrEqual(16);
+    expect(desktopBottomRect.top).toBeGreaterThanOrEqual(0);
+    expect(desktopBottomRect.bottom).toBeLessThanOrEqual(desktopBottomRect.innerHeight);
 
     // Browser posts a new memo -> CLI `times latest` decrypts it!
     await page.locator("#composer-input").fill("ブラウザから CLI へのクリップボード");
@@ -337,6 +365,56 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await page.locator("#more-button").click();
     await page.locator("#menu-lang").click();
     await expect(page.locator(".item").first()).toContainText("コピー");
+
+    // Post 12 items so the timeline overflows multiple mobile viewports, then reload and verify scroll-to-bottom!
+    for (let i = 1; i <= 12; i++) {
+      await page.locator("#composer-input").fill(`Mobile timeline post #${i}\nline 2 of item ${i}`);
+      await page.locator("#send-button").click();
+      await expect(page.locator(".item")).toHaveCount(i + 1);
+    }
+
+    // Reload and unlock via passkey -> latest item (#12) MUST be visible in viewport at bottom!
+    await page.reload();
+    await expect(page.locator("#gate")).toBeVisible();
+    await page.getByRole("button", { name: "パスキーで開く" }).click();
+    await expect(page.locator("#app")).toBeVisible();
+    await expect(page.locator(".item")).toHaveCount(13);
+
+    // Wait briefly for double-RAF / ResizeObserver bottom pin
+    await page.waitForTimeout(250);
+    const scrollState = await page.evaluate(() => {
+      const last = document.querySelector("#timeline .item:last-child");
+      const rect = last ? last.getBoundingClientRect() : null;
+      const doc = document.documentElement;
+      return {
+        scrollY: window.scrollY,
+        distanceFromBottom: doc.scrollHeight - (window.scrollY + window.innerHeight),
+        lastTop: rect?.top ?? -1,
+        lastBottom: rect?.bottom ?? -1,
+        innerHeight: window.innerHeight,
+      };
+    });
+    expect(scrollState.scrollY).toBeGreaterThan(0);
+    expect(scrollState.distanceFromBottom).toBeLessThanOrEqual(16);
+    expect(scrollState.lastTop).toBeGreaterThanOrEqual(0);
+    expect(scrollState.lastBottom).toBeLessThanOrEqual(scrollState.innerHeight);
+
+    // Scrolling up to inspect older history must NOT be yanked back down
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(250);
+    const stayedAtTop = await page.evaluate(() => window.scrollY);
+    expect(stayedAtTop).toBeLessThanOrEqual(10);
+
+    // Posting a new item scrolls back to the bottom automatically
+    await page.locator("#composer-input").fill("Newest item after reading history");
+    await page.locator("#send-button").click();
+    await expect(page.locator(".item")).toHaveCount(14);
+    await page.waitForTimeout(250);
+    const afterPostScroll = await page.evaluate(() => {
+      const doc = document.documentElement;
+      return doc.scrollHeight - (window.scrollY + window.innerHeight);
+    });
+    expect(afterPostScroll).toBeLessThanOrEqual(16);
 
     const appOverflowJa = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,

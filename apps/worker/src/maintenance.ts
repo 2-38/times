@@ -2,7 +2,7 @@
  * Periodic GC & cleanup job (runs via Cloudflare Cron Trigger).
  *
  * 1. Retries any R2 object deletions that failed during synchronous item/account deletion.
- * 2. Purges uncommitted orphan attachments older than 1 hour from R2 + D1.
+ * 2. Purges uncommitted orphan attachments (and their chunks) older than 1 hour from R2 + D1.
  * 3. Cleans expired challenges, device link requests, rate-limit windows, and abandoned pending accounts.
  */
 
@@ -41,7 +41,7 @@ export async function runMaintenance(env: Env): Promise<{
     }
   }
 
-  // 2. Purge uncommitted orphan attachments older than 1 hour
+  // 2. Purge uncommitted orphan attachments (both single-blob and chunked) older than 1 hour
   const orphanCutoff = now - ORPHAN_ATTACHMENT_GRACE_MS;
   const orphans = await env.DB.prepare(
     `SELECT id, account_id, object_key, cipher_bytes
@@ -53,17 +53,27 @@ export async function runMaintenance(env: Env): Promise<{
     .all<{ id: string; account_id: string; object_key: string; cipher_bytes: number }>();
 
   for (const orphan of orphans.results ?? []) {
-    try {
-      await env.MEDIA.delete(orphan.object_key);
-    } catch {
-      await env.DB.prepare(
-        `INSERT INTO pending_r2_deletes (object_key, attempts, created_at, last_attempt_at)
-         VALUES (?1, 1, ?2, ?2)
-         ON CONFLICT(object_key) DO NOTHING`,
-      )
-        .bind(orphan.object_key, now)
-        .run();
+    const chunkRows = await env.DB.prepare(
+      `SELECT object_key FROM attachment_chunks WHERE attachment_id = ?1`,
+    )
+      .bind(orphan.id)
+      .all<{ object_key: string }>();
+
+    const keys = [orphan.object_key, ...(chunkRows.results ?? []).map((r) => r.object_key)];
+    for (const key of keys) {
+      try {
+        await env.MEDIA.delete(key);
+      } catch {
+        await env.DB.prepare(
+          `INSERT INTO pending_r2_deletes (object_key, attempts, created_at, last_attempt_at)
+           VALUES (?1, 1, ?2, ?2)
+           ON CONFLICT(object_key) DO NOTHING`,
+        )
+          .bind(key, now)
+          .run();
+      }
     }
+
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM attachments WHERE id = ?1 AND state = 'uploaded'`).bind(orphan.id),
       env.DB.prepare(
@@ -81,9 +91,9 @@ export async function runMaintenance(env: Env): Promise<{
     env.DB.prepare(`DELETE FROM challenges WHERE expires_at < ?1`).bind(now),
     env.DB.prepare(`DELETE FROM device_link_requests WHERE expires_at < ?1`).bind(now),
     env.DB.prepare(`DELETE FROM rate_limits WHERE expires_at < ?1`).bind(now),
-    env.DB.prepare(
-      `DELETE FROM accounts WHERE status = 'pending' AND created_at < ?1`,
-    ).bind(now - PENDING_ACCOUNT_GRACE_MS),
+    env.DB.prepare(`DELETE FROM accounts WHERE status = 'pending' AND created_at < ?1`).bind(
+      now - PENDING_ACCOUNT_GRACE_MS,
+    ),
   ]);
 
   return { retriedR2, orphansCleaned };

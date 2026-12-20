@@ -11,7 +11,7 @@
 - **メール・パスワード不要**: WebAuthn 発見可能パスキー（`residentKey: required`, `userVerification: required`）のみ。複数端末のパスキー追加登録と、PRF 非対応端末向けの明示的な復旧キー（`TMS1.`）フォールバックに対応。
 - **完全ゼロ知識（サーバー平文ゼロ）**:
   - 端末生成の 256-bit Master Key（VMK）を各パスキーの WebAuthn PRF 出力 → HKDF-SHA256 KEK で AES-256-GCM ラップ保管。
-  - 各投稿の本文（テキスト・URL）および添付ファイル（画像・スクショ・任意ファイル）とファイル名・MIME タイプは、投稿ごとのランダム 256-bit DEK（AES-256-GCM）で端末暗号化し、`origin / accountId / itemId / kind / version` を AAD にバインド。
+  - 各投稿の本文（テキスト・URL）および添付ファイル（1 ファイル最大 **100 MiB**、4 MiB チャンク分割暗号化対応・アカウント上限 5 GiB）とファイル名・MIME タイプは、投稿ごとのランダム 256-bit DEK（AES-256-GCM）で端末暗号化し、`origin / accountId / itemId / kind / version` を AAD にバインド。
   - D1 と非公開 R2 には不透明 ID・タイムスタンプ・バイト数・暗号文のみを保存し、平文・検索語・ファイル名・生 IP は 1 バイトも送信・保存しません。
 - **画像 EXIF 自動剥離**: JPEG / PNG / WebP アップロード時に、端末側（Web / CLI 共通）で EXIF（GPS 位置情報等）・XMP・コメントを自動剥離してから暗号化アップロードします。
 - **超ミニマルな日英対応 UI（JA / EN）+ PWA Share Target**:

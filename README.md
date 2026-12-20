@@ -11,7 +11,7 @@ Built as a sister service to [`txt.2-38.com`](https://txt.2-38.com): zero title 
 - **Passkey-Only Authentication + WebAuthn PRF**: Discoverable passkeys (`residentKey: required`, `userVerification: required`) with multi-device passkey support and an explicit Recovery Key (`TMS1.`) fallback for non-PRF devices.
 - **Zero Plaintext on Server**:
   - A client-generated 256-bit Vault Master Key (VMK) is wrapped per passkey using WebAuthn PRF output -> HKDF-SHA256 KEK -> AES-256-GCM.
-  - Every post (text, URLs, attachment filenames, original MIME types) and every attachment binary is encrypted client-side under a fresh random 256-bit DEK (AES-256-GCM) wrapped by the VMK, with AAD binding `(origin, accountId, itemId, kind, version)`.
+  - Every post (text, URLs, attachment filenames, original MIME types) and every attachment binary (up to **100 MiB per file** via 4 MiB chunked E2EE; 5 GiB per-account quota) is encrypted client-side under a fresh random 256-bit DEK (AES-256-GCM) wrapped by the VMK, with AAD binding `(origin, accountId, itemId, kind, version)`.
   - D1 and private R2 store only opaque UUIDs, timestamps, byte counts, and ciphertexts—zero plaintext, search terms, filenames, or raw IP addresses.
 - **Automatic Client-Side EXIF Stripping**: Strips EXIF (GPS location, camera info), XMP, and comment metadata from JPEG, PNG, and WebP images before encryption on both Web and CLI.
 - **Ultra-Minimal Bilingual UI (JA / EN) + PWA Share Target**:

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   decryptAttachment,
+  decryptAttachmentChunk,
   decryptItemBody,
   deriveRecoveryAuth,
   encryptAttachment,
+  encryptAttachmentChunk,
   encryptItemBody,
   formatRecoveryKey,
   generateLinkKeyPair,
@@ -215,6 +217,83 @@ describe("item DEK + body + attachment encryption with full AAD binding", () => 
     const flipped = body.ciphertext.slice();
     flipped[0] = (flipped[0] ?? 0) ^ 0x01;
     await expect(decryptItemBody(dek, body.nonce, flipped, ctx)).rejects.toThrow();
+
+    // Chunked attachment encryption (for > 4 MiB up to 100 MiB) + reorder/truncation rejection
+    const noncePrefix = randomBytes(8);
+    const chunk0Plain = new TextEncoder().encode("CHUNK_ZERO_BYTES");
+    const chunk1Plain = new TextEncoder().encode("CHUNK_ONE_BYTES!");
+    const totalPlainBytes = chunk0Plain.byteLength + chunk1Plain.byteLength;
+    const chunk0Cipher = await encryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId: ATT_ID,
+      noncePrefix,
+      chunkIndex: 0,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkPlain: chunk0Plain,
+    });
+    const chunk1Cipher = await encryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId: ATT_ID,
+      noncePrefix,
+      chunkIndex: 1,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkPlain: chunk1Plain,
+    });
+
+    const dec0 = await decryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId: ATT_ID,
+      noncePrefix,
+      chunkIndex: 0,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkCipher: chunk0Cipher,
+    });
+    const dec1 = await decryptAttachmentChunk({
+      dek,
+      ctx,
+      attachmentId: ATT_ID,
+      noncePrefix,
+      chunkIndex: 1,
+      chunkCount: 2,
+      totalPlainBytes,
+      chunkCipher: chunk1Cipher,
+    });
+    expect(dec0).toEqual(chunk0Plain);
+    expect(dec1).toEqual(chunk1Plain);
+
+    // Swapping chunk 0 into position 1 must fail AAD/nonce authentication
+    await expect(
+      decryptAttachmentChunk({
+        dek,
+        ctx,
+        attachmentId: ATT_ID,
+        noncePrefix,
+        chunkIndex: 1,
+        chunkCount: 2,
+        totalPlainBytes,
+        chunkCipher: chunk0Cipher,
+      }),
+    ).rejects.toThrow();
+
+    // Wrong chunkCount (truncation attempt) must fail
+    await expect(
+      decryptAttachmentChunk({
+        dek,
+        ctx,
+        attachmentId: ATT_ID,
+        noncePrefix,
+        chunkIndex: 0,
+        chunkCount: 1,
+        totalPlainBytes,
+        chunkCipher: chunk0Cipher,
+      }),
+    ).rejects.toThrow();
   });
 });
 

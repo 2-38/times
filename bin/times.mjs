@@ -24,7 +24,10 @@ const REPOSITORY = "kandotrun/times";
 const FORMAT_VERSION = 1;
 const KEY_BYTES = 32;
 const NONCE_BYTES = 12;
+const NONCE_PREFIX_BYTES = 8;
 const TAG_BYTES = 16;
+const MAX_ATTACHMENT_PLAIN_BYTES = 100 * 1024 * 1024;
+const ATTACHMENT_CHUNK_PLAIN_BYTES = 4 * 1024 * 1024;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -200,6 +203,29 @@ async function deriveAttachmentKey(dek, ctx, attachmentId) {
       ctx.version ?? FORMAT_VERSION,
     ),
     KEY_BYTES,
+  );
+}
+
+function attachmentChunkNonce(noncePrefix, chunkIndex) {
+  const out = new Uint8Array(NONCE_BYTES);
+  out.set(noncePrefix, 0);
+  new DataView(out.buffer).setUint32(8, chunkIndex, false);
+  return out;
+}
+
+function attachmentChunkAad(ctx, attachmentId, chunkIndex, chunkCount, totalPlainBytes, chunkPlainBytes) {
+  return encode(
+    "times/v1/item",
+    ctx.origin,
+    uuidToBytes(ctx.accountId),
+    uuidToBytes(ctx.itemId),
+    "attachment-chunk",
+    ctx.version ?? FORMAT_VERSION,
+    uuidToBytes(attachmentId),
+    chunkIndex,
+    chunkCount,
+    totalPlainBytes,
+    chunkPlainBytes,
   );
 }
 
@@ -914,42 +940,87 @@ async function cmdPost(positional, flags) {
     const rawBytes = new Uint8Array(await fs.readFile(filePath));
     const sanitized = stripImageMetadata(rawBytes);
     const plainBytes = sanitized.bytes;
+    if (plainBytes.byteLength === 0) throw new Error(`File is empty: ${filePath}`);
+    if (plainBytes.byteLength > MAX_ATTACHMENT_PLAIN_BYTES) {
+      throw new Error(`File exceeds 100 MiB limit: ${filePath}`);
+    }
     const attachmentId = crypto.randomUUID();
     const attKey = await deriveAttachmentKey(dek, ctx, attachmentId);
-    const attNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
-    const ciphertext = await aesGcmEncrypt(
-      attKey,
-      attNonce,
-      plainBytes,
-      itemAad(ctx, "attachment", attachmentId),
-    );
-
-    const uploadRes = await fetch(
-      `${creds.origin}/api/v1/attachments/${encodeURIComponent(attachmentId)}?itemId=${encodeURIComponent(itemId)}`,
-      {
-        method: "PUT",
-        redirect: "error",
-        headers: {
-          authorization: `Bearer ${creds.token}`,
-          "content-type": "application/octet-stream",
-          "user-agent": "times-cli/0.1.0",
-        },
-        body: ciphertext,
-        signal: AbortSignal.timeout(60_000),
-      },
-    );
-    if (!uploadRes.ok) {
-      throw new Error(`Attachment upload failed (HTTP ${uploadRes.status})`);
-    }
-
     const baseName = path.basename(filePath);
-    attachmentsMeta.push({
-      attachmentId,
-      name: baseName,
-      mime: guessMime(baseName),
-      plainBytes: plainBytes.byteLength,
-      nonce: toBase64Url(attNonce),
-    });
+
+    if (plainBytes.byteLength <= ATTACHMENT_CHUNK_PLAIN_BYTES) {
+      const attNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+      const ciphertext = await aesGcmEncrypt(
+        attKey,
+        attNonce,
+        plainBytes,
+        itemAad(ctx, "attachment", attachmentId),
+      );
+      const uploadRes = await fetch(
+        `${creds.origin}/api/v1/attachments/${encodeURIComponent(attachmentId)}?itemId=${encodeURIComponent(itemId)}`,
+        {
+          method: "PUT",
+          redirect: "error",
+          headers: {
+            authorization: `Bearer ${creds.token}`,
+            "content-type": "application/octet-stream",
+            "user-agent": "times-cli/0.1.0",
+          },
+          body: ciphertext,
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      if (!uploadRes.ok) {
+        throw new Error(`Attachment upload failed (HTTP ${uploadRes.status})`);
+      }
+      attachmentsMeta.push({
+        attachmentId,
+        name: baseName,
+        mime: guessMime(baseName),
+        plainBytes: plainBytes.byteLength,
+        nonce: toBase64Url(attNonce),
+      });
+    } else {
+      const chunkCount = Math.ceil(plainBytes.byteLength / ATTACHMENT_CHUNK_PLAIN_BYTES);
+      const noncePrefix = crypto.getRandomValues(new Uint8Array(NONCE_PREFIX_BYTES));
+      for (let i = 0; i < chunkCount; i++) {
+        const start = i * ATTACHMENT_CHUNK_PLAIN_BYTES;
+        const end = Math.min(plainBytes.byteLength, start + ATTACHMENT_CHUNK_PLAIN_BYTES);
+        const chunkPlain = plainBytes.subarray(start, end);
+        const chunkCipher = await aesGcmEncrypt(
+          attKey,
+          attachmentChunkNonce(noncePrefix, i),
+          chunkPlain,
+          attachmentChunkAad(ctx, attachmentId, i, chunkCount, plainBytes.byteLength, chunkPlain.byteLength),
+        );
+        const uploadRes = await fetch(
+          `${creds.origin}/api/v1/attachments/${encodeURIComponent(attachmentId)}/chunks/${i}?itemId=${encodeURIComponent(itemId)}&chunkCount=${chunkCount}`,
+          {
+            method: "PUT",
+            redirect: "error",
+            headers: {
+              authorization: `Bearer ${creds.token}`,
+              "content-type": "application/octet-stream",
+              "user-agent": "times-cli/0.1.0",
+            },
+            body: chunkCipher,
+            signal: AbortSignal.timeout(60_000),
+          },
+        );
+        if (!uploadRes.ok) {
+          throw new Error(`Attachment chunk ${i} upload failed (HTTP ${uploadRes.status})`);
+        }
+      }
+      attachmentsMeta.push({
+        attachmentId,
+        name: baseName,
+        mime: guessMime(baseName),
+        plainBytes: plainBytes.byteLength,
+        nonce: toBase64Url(noncePrefix),
+        chunkBytes: ATTACHMENT_CHUNK_PLAIN_BYTES,
+        chunkCount,
+      });
+    }
   }
 
   const payload = { v: 1, text, attachments: attachmentsMeta };
@@ -1064,20 +1135,6 @@ async function cmdGet(positional, flags) {
     const idx = Number.isInteger(flags.index) ? flags.index : 0;
     const att = item.attachments[idx];
     if (!att) throw new Error(`No attachment at index ${idx}`);
-    const attRes = await fetch(
-      `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}`,
-      {
-        method: "GET",
-        redirect: "error",
-        headers: {
-          authorization: `Bearer ${creds.token}`,
-          "user-agent": "times-cli/0.1.0",
-        },
-        signal: AbortSignal.timeout(60_000),
-      },
-    );
-    if (!attRes.ok) throw new Error(`Attachment download failed (HTTP ${attRes.status})`);
-    const cipher = new Uint8Array(await attRes.arrayBuffer());
     const ctx = {
       origin: creds.origin,
       accountId: creds.accountId,
@@ -1085,12 +1142,58 @@ async function cmdGet(positional, flags) {
       version: item.formatVersion,
     };
     const attKey = await deriveAttachmentKey(item.dek, ctx, att.attachmentId);
-    const plain = await aesGcmDecrypt(
-      attKey,
-      fromBase64Url(att.nonce),
-      cipher,
-      itemAad(ctx, "attachment", att.attachmentId),
-    );
+    let plain;
+    if (att.chunkCount && att.chunkCount > 0) {
+      const noncePrefix = fromBase64Url(att.nonce);
+      const chunks = [];
+      for (let i = 0; i < att.chunkCount; i++) {
+        const attRes = await fetch(
+          `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}/chunks/${i}`,
+          {
+            method: "GET",
+            redirect: "error",
+            headers: {
+              authorization: `Bearer ${creds.token}`,
+              "user-agent": "times-cli/0.1.0",
+            },
+            signal: AbortSignal.timeout(60_000),
+          },
+        );
+        if (!attRes.ok) throw new Error(`Attachment chunk ${i} download failed (HTTP ${attRes.status})`);
+        const chunkCipher = new Uint8Array(await attRes.arrayBuffer());
+        const chunkPlainBytes = chunkCipher.byteLength - TAG_BYTES;
+        chunks.push(
+          await aesGcmDecrypt(
+            attKey,
+            attachmentChunkNonce(noncePrefix, i),
+            chunkCipher,
+            attachmentChunkAad(ctx, att.attachmentId, i, att.chunkCount, att.plainBytes, chunkPlainBytes),
+          ),
+        );
+      }
+      plain = concat(...chunks);
+    } else {
+      const attRes = await fetch(
+        `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}`,
+        {
+          method: "GET",
+          redirect: "error",
+          headers: {
+            authorization: `Bearer ${creds.token}`,
+            "user-agent": "times-cli/0.1.0",
+          },
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      if (!attRes.ok) throw new Error(`Attachment download failed (HTTP ${attRes.status})`);
+      const cipher = new Uint8Array(await attRes.arrayBuffer());
+      plain = await aesGcmDecrypt(
+        attKey,
+        fromBase64Url(att.nonce),
+        cipher,
+        itemAad(ctx, "attachment", att.attachmentId),
+      );
+    }
     await fs.writeFile(flags.out, plain);
     process.stdout.write(`Wrote ${plain.byteLength} bytes to ${flags.out}\n`);
     return;
