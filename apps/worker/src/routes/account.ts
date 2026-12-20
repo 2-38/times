@@ -42,6 +42,10 @@ accountRoutes.delete("/account", async (c) => {
   ];
 
   await c.env.DB.batch([
+    c.env.DB.prepare(
+      `DELETE FROM passgrant_approval_proofs
+        WHERE approval_id IN (SELECT approval_id FROM passgrant_approvals WHERE account_id = ?1)`,
+    ).bind(auth.accountId),
     c.env.DB.prepare(`DELETE FROM accounts WHERE id = ?1`).bind(auth.accountId),
     c.env.DB.prepare(
       `UPDATE global_usage SET used_bytes = MAX(0, used_bytes - ?1) WHERE id = 1`,

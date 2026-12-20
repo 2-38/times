@@ -1088,6 +1088,146 @@ body {
   font-size: 12px;
 }
 
+/* ------------------------------------------------------------------ */
+/* Passgrant delegation, Step-Up WYSIWYS approval & Agent Access UI    */
+/* ------------------------------------------------------------------ */
+
+.pg-vcode-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background-color: var(--accent-soft);
+  text-align: center;
+}
+
+.pg-vcode-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pg-vcode-value {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.pg-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background-color: var(--surface-muted);
+}
+
+.pg-kv-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pg-kv-key {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.pg-kv-val {
+  font-size: 13px;
+  color: var(--ink);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.pg-kv-val.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.pg-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.pg-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.pg-badge-stepup {
+  border-color: var(--danger-line);
+  background-color: var(--danger-bg);
+  color: var(--danger);
+}
+
+.pg-agent-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.pg-agent-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.pg-agent-title {
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.pg-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pg-inline-form {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.pg-inline-form input {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background-color: var(--surface-muted);
+  color: var(--ink);
+}
+
 .toast {
   position: fixed;
   left: 50%;

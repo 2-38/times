@@ -93,6 +93,15 @@ for (const file of [
   await fs.copyFile(path.join(root, "static", file), path.join(dist, file));
 }
 
+// Keep Worker's embedded SKILL.md string strictly in sync with static/SKILL.md
+const skillMdText = await fs.readFile(path.join(root, "static", "SKILL.md"), "utf8");
+const generatedSkillDir = path.join(repoRoot, "apps/worker/src/generated");
+await fs.mkdir(generatedSkillDir, { recursive: true });
+await fs.writeFile(
+  path.join(generatedSkillDir, "skill-content.ts"),
+  `// Auto-generated from apps/web/static/SKILL.md by apps/web/build.mjs. Do not edit directly.\nexport const SKILL_VERSION = "0.2.0";\nexport const SKILL_URI = "skill://times/SKILL.md";\nexport const SKILL_MD = ${JSON.stringify(skillMdText)};\n`,
+);
+
 const html = await fs.readFile(path.join(dist, "index.html"), "utf8");
 await fs.writeFile(
   path.join(dist, "index.html"),

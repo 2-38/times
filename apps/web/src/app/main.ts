@@ -28,12 +28,14 @@ import {
   MAX_ATTACHMENT_PLAIN_BYTES,
   MAX_ITEM_TEXT_CHARS,
 } from "../../../../packages/protocol/src/limits.ts";
-import { api, ApiClientError } from "./api.ts";
+import { wrapSecretForEcdhRecipient } from "../../../../packages/protocol/src/passgrant/prf-vault.ts";
+import { api, ApiClientError, type PassgrantDelegationInfo } from "./api.ts";
 import { getLang, t, toggleLang } from "./i18n.ts";
 import { clearElement, formatBytes, formatTimestamp, renderLinkedText } from "./render.ts";
 import { trustedServiceWorkerUrl } from "./trusted-types.ts";
 import { VaultState, type DecryptedItem } from "./vault.ts";
 import {
+  assertPasskeyForPassgrant,
   assertPasskeyWithPrf,
   createPasskeyWithPrf,
   isWebAuthnAvailable,
@@ -77,6 +79,7 @@ const moreBtn = document.getElementById("more-button") as HTMLButtonElement;
 const moreMenuDialog = document.getElementById("more-menu") as HTMLDialogElement;
 const menuSearchBtn = document.getElementById("menu-search") as HTMLButtonElement;
 const menuDevicesBtn = document.getElementById("menu-devices") as HTMLButtonElement;
+const menuAgentsBtn = document.getElementById("menu-agents") as HTMLButtonElement;
 const menuCliLinkBtn = document.getElementById("menu-cli-link") as HTMLButtonElement;
 const menuLangBtn = document.getElementById("menu-lang") as HTMLButtonElement;
 const menuLogoutBtn = document.getElementById("menu-logout") as HTMLButtonElement;
@@ -99,6 +102,8 @@ let sending = false;
 let toastTimer: number | null = null;
 let pendingLinkCode: string | null = null;
 let pendingShareToken: string | null = null;
+let pendingDelegationId: string | null = null;
+let pendingApprovalId: string | null = null;
 let pollTimer: number | null = null;
 let pinToBottom = true;
 let programmaticScrollUntil = 0;
@@ -162,6 +167,7 @@ function applyStaticLocale(): void {
   moreMenuDialog.setAttribute("aria-label", m.moreMenuAria);
   menuSearchBtn.textContent = m.menuSearch;
   menuDevicesBtn.textContent = m.menuDevices;
+  menuAgentsBtn.textContent = m.menuAgents;
   menuCliLinkBtn.textContent = m.menuCliLink;
   menuLangBtn.textContent = m.switchLangLabel;
   menuLogoutBtn.textContent = m.menuLogout;
@@ -240,6 +246,7 @@ function openDialog(
     dialogActionsEl.appendChild(btn);
   }
   if (!dialogEl.open) dialogEl.showModal();
+  dialogEl.scrollTop = 0;
 }
 
 function closeDialog(): void {
@@ -271,7 +278,13 @@ function showGate(mode: "welcome" | "locked" | "no-prf"): void {
   appEl.hidden = true;
   gateEl.hidden = false;
   clearElement(gateActionsEl);
-  setGateFootnote("");
+  if (pendingDelegationId) {
+    setGateFootnote(m.agentsDelegateGateNotice);
+  } else if (pendingApprovalId) {
+    setGateFootnote(m.agentsApproveGateNotice);
+  } else {
+    setGateFootnote("");
+  }
 
   if (mode === "no-prf") {
     gateTitleEl.textContent = m.gateNoPrfTitle;
@@ -491,6 +504,16 @@ async function enterUnlockedApp(activeVault: VaultState): Promise<void> {
     const code = pendingLinkCode;
     pendingLinkCode = null;
     openCliLinkDialog(code);
+  }
+
+  if (pendingDelegationId) {
+    const dlgId = pendingDelegationId;
+    pendingDelegationId = null;
+    void openDelegationById(dlgId);
+  } else if (pendingApprovalId) {
+    const aprId = pendingApprovalId;
+    pendingApprovalId = null;
+    void openStepUpApprovalDialog(aprId);
   }
 
   if (pollTimer !== null) window.clearInterval(pollTimer);
@@ -1143,6 +1166,414 @@ async function handleRotateRecovery(): Promise<void> {
   }
 }
 
+function buildVcodeBox(code: string): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "pg-vcode-box";
+  const label = document.createElement("span");
+  label.className = "pg-vcode-label";
+  label.textContent = t().pgVcodeLabel;
+  const val = document.createElement("div");
+  val.className = "pg-vcode-value";
+  val.id = "pg-verification-code";
+  val.textContent = code;
+  box.append(label, val);
+  return box;
+}
+
+function buildScopeBadges(scopes: string[], stepUpScopes: string[]): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "pg-badges";
+  for (const s of scopes) {
+    const b = document.createElement("span");
+    b.className = "pg-badge";
+    b.textContent = s;
+    wrap.appendChild(b);
+  }
+  for (const s of stepUpScopes) {
+    const b = document.createElement("span");
+    b.className = "pg-badge pg-badge-stepup";
+    b.textContent = `${s} (step-up)`;
+    wrap.appendChild(b);
+  }
+  return wrap;
+}
+
+function buildKvRow(key: string, value: string | HTMLElement, mono = false): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "pg-kv-row";
+  const k = document.createElement("div");
+  k.className = "pg-kv-key";
+  k.textContent = key;
+  row.appendChild(k);
+  if (typeof value === "string") {
+    const v = document.createElement("div");
+    v.className = mono ? "pg-kv-val mono" : "pg-kv-val";
+    v.textContent = value;
+    row.appendChild(v);
+  } else {
+    row.appendChild(value);
+  }
+  return row;
+}
+
+async function openAgentsDialog(): Promise<void> {
+  if (!vault) return;
+  const m = t();
+  try {
+    const data = await api.listPassgrantMandates();
+    let codeInput: HTMLInputElement;
+    openDialog(
+      m.agentsDialogTitle,
+      (body) => {
+        if (data.pendingApprovals.length > 0) {
+          const aprSec = document.createElement("div");
+          aprSec.className = "list-section";
+          const aprHeading = document.createElement("h3");
+          aprHeading.textContent = m.agentsPendingApprovalsHeading;
+          aprSec.appendChild(aprHeading);
+
+          for (const apr of data.pendingApprovals) {
+            const row = document.createElement("div");
+            row.className = "list-row pg-agent-row";
+            const info = document.createElement("div");
+            info.className = "pg-agent-meta";
+            const title = document.createElement("div");
+            title.className = "pg-agent-title";
+            title.textContent = `${apr.summary.title} (${apr.verificationCode})`;
+            const sub = document.createElement("div");
+            sub.className = "muted";
+            sub.textContent = `${apr.agentName} · ${m.agentsExpiresLabel(formatTimestamp(apr.expiresAt * 1000))}`;
+            info.append(title, sub);
+
+            const reviewBtn = document.createElement("button");
+            reviewBtn.type = "button";
+            reviewBtn.className = "item-action";
+            reviewBtn.textContent = m.agentsReviewBtn;
+            reviewBtn.addEventListener("click", () => {
+              void openStepUpApprovalDialog(apr.approvalId);
+            });
+
+            row.append(info, reviewBtn);
+            aprSec.appendChild(row);
+          }
+          body.appendChild(aprSec);
+        }
+
+        const manSec = document.createElement("div");
+        manSec.className = "list-section";
+        const manHeading = document.createElement("h3");
+        manHeading.textContent = m.agentsActiveHeading;
+        manSec.appendChild(manHeading);
+
+        if (data.mandates.length === 0) {
+          const none = document.createElement("p");
+          none.className = "muted";
+          none.textContent = m.agentsNone;
+          manSec.appendChild(none);
+        } else {
+          for (const man of data.mandates) {
+            const row = document.createElement("div");
+            row.className = "list-row pg-agent-row";
+            row.dataset.mandateId = man.mandateId;
+
+            const info = document.createElement("div");
+            info.className = "pg-agent-meta";
+            const title = document.createElement("div");
+            title.className = "pg-agent-title";
+            title.textContent = man.agentName;
+
+            const badges = buildScopeBadges(man.scopes, man.stepUpScopes);
+
+            const sub = document.createElement("div");
+            sub.className = "muted";
+            const lastUsed = man.lastUsedAt
+              ? m.agentsLastUsedLabel(formatTimestamp(man.lastUsedAt))
+              : m.agentsNeverUsed;
+            sub.textContent = `${m.agentsExpiresLabel(formatTimestamp(man.expiresAt * 1000))} · ${lastUsed} · ${m.agentsDepthLabel(man.maxDepth)}`;
+
+            info.append(title, badges, sub);
+
+            const revokeBtn = document.createElement("button");
+            revokeBtn.type = "button";
+            revokeBtn.className = "item-action delete";
+            revokeBtn.dataset.revokeMandate = man.mandateId;
+            revokeBtn.textContent = m.agentsRevokeNow;
+            revokeBtn.addEventListener("click", async () => {
+              try {
+                await api.revokePassgrantMandate(man.mandateId);
+                showToast(t().agentsRevokedToast(man.agentName));
+                await openAgentsDialog();
+              } catch (error) {
+                showToast(friendlyError(error));
+              }
+            });
+
+            row.append(info, revokeBtn);
+            manSec.appendChild(row);
+          }
+        }
+        body.appendChild(manSec);
+
+        const inspectSec = document.createElement("div");
+        inspectSec.className = "list-section";
+        const inspectHeading = document.createElement("h3");
+        inspectHeading.textContent = m.agentsInspectHeading;
+        const form = document.createElement("div");
+        form.className = "pg-inline-form";
+        codeInput = document.createElement("input");
+        codeInput.type = "text";
+        codeInput.id = "pg-inspect-code-input";
+        codeInput.placeholder = m.agentsInspectPlaceholder;
+        codeInput.autocomplete = "off";
+        codeInput.spellcheck = false;
+        const inspectBtn = document.createElement("button");
+        inspectBtn.type = "button";
+        inspectBtn.className = "text-button";
+        inspectBtn.textContent = m.agentsInspectBtn;
+        inspectBtn.addEventListener("click", async () => {
+          const val = codeInput.value.trim();
+          if (!val) return;
+          try {
+            const info = await api.inspectPassgrantDelegation(val);
+            openDelegationApprovalDialog(info);
+          } catch (error) {
+            showToast(friendlyError(error));
+          }
+        });
+        form.append(codeInput, inspectBtn);
+        inspectSec.append(inspectHeading, form);
+        body.appendChild(inspectSec);
+      },
+      [
+        {
+          label: m.close,
+          variant: "secondary",
+          onClick: () => closeDialog(),
+        },
+      ],
+    );
+  } catch (error) {
+    showToast(friendlyError(error));
+  }
+}
+
+async function openDelegationById(delegationId: string): Promise<void> {
+  if (!vault) return;
+  try {
+    const info = await api.getPassgrantDelegation(delegationId);
+    openDelegationApprovalDialog(info);
+  } catch (error) {
+    showToast(friendlyError(error));
+  }
+}
+
+function openDelegationApprovalDialog(info: PassgrantDelegationInfo): void {
+  if (!vault) return;
+  const m = t();
+  let statusEl: HTMLElement;
+  let busy = false;
+
+  openDialog(
+    m.pgDelegateTitle,
+    (body) => {
+      const p = document.createElement("p");
+      p.textContent = m.pgDelegateBody;
+
+      const vcode = buildVcodeBox(info.verificationCode);
+
+      const kv = document.createElement("div");
+      kv.className = "pg-kv";
+      kv.append(
+        buildKvRow(m.pgAgentNameLabel, info.agentName),
+        buildKvRow(m.pgAgentKeyLabel, info.agentJkt, true),
+        buildKvRow(m.pgDirectScopesLabel, buildScopeBadges(info.scopes, [])),
+        buildKvRow(m.pgStepUpScopesLabel, buildScopeBadges([], info.stepUpScopes)),
+        buildKvRow(
+          m.pgExpiryLabel,
+          formatTimestamp(Date.now() + info.ttlSeconds * 1000),
+        ),
+        buildKvRow(m.pgMaxDepthLabel, m.agentsDepthLabel(info.maxDepth)),
+      );
+
+      statusEl = document.createElement("p");
+      statusEl.className = "muted";
+      statusEl.id = "pg-delegate-status";
+
+      body.append(p, vcode, kv, statusEl);
+    },
+    [
+      {
+        label: m.pgApproveWithPasskey,
+        variant: "primary",
+        onClick: async () => {
+          if (!vault || busy) return;
+          busy = true;
+          try {
+            statusEl.textContent = t().statusCheckingPasskey;
+            const prepared = await api.preparePassgrantDelegation(info.delegationId);
+            const assertion = await assertPasskeyForPassgrant(prepared.webauthnOptions);
+
+            const vmk = vault.getVmkCopy();
+            try {
+              const wrappedVmkEnvelope = await wrapSecretForEcdhRecipient({
+                recipientPublicKeyRaw: prepared.ecdhPublicKeyRaw,
+                plaintext: vmk,
+                context: prepared.wrapContext,
+              });
+              await api.approvePassgrantDelegation(info.delegationId, {
+                payload: prepared.payload,
+                assertion,
+                wrappedVmkEnvelope,
+                keyVersion: vault.keyVersion,
+              });
+            } finally {
+              vmk.fill(0);
+            }
+
+            closeDialog();
+            showToast(t().pgDelegateApprovedToast(info.agentName));
+          } catch (error) {
+            statusEl.textContent = friendlyError(error);
+          } finally {
+            busy = false;
+          }
+        },
+      },
+      {
+        label: m.pgReject,
+        variant: "secondary",
+        onClick: async () => {
+          if (busy) return;
+          busy = true;
+          try {
+            await api.rejectPassgrantDelegation(info.delegationId);
+            closeDialog();
+            showToast(t().pgDelegateRejectedToast);
+          } catch (error) {
+            statusEl.textContent = friendlyError(error);
+          } finally {
+            busy = false;
+          }
+        },
+      },
+    ],
+  );
+}
+
+async function openStepUpApprovalDialog(approvalId: string): Promise<void> {
+  if (!vault) return;
+  const m = t();
+  try {
+    const detail = await api.getPassgrantApproval(approvalId);
+    if (detail.status !== "pending") {
+      showToast(m.pgAlreadyDecided(detail.status));
+      return;
+    }
+
+    let statusEl: HTMLElement;
+    let busy = false;
+
+    openDialog(
+      m.pgStepUpTitle,
+      (body) => {
+        const p = document.createElement("p");
+        p.textContent = m.pgStepUpBody;
+
+        const vcode = buildVcodeBox(detail.verificationCode);
+
+        const kv = document.createElement("div");
+        kv.className = "pg-kv";
+        kv.append(
+          buildKvRow(m.pgAgentNameLabel, detail.agentName),
+          buildKvRow(m.pgActionLabel, detail.summary.title),
+        );
+        if (detail.summary.description) {
+          kv.appendChild(buildKvRow(m.pgTargetLabel, detail.summary.description));
+        }
+        if (Array.isArray(detail.summary.fields)) {
+          for (const field of detail.summary.fields) {
+            kv.appendChild(buildKvRow(field.label, field.value, true));
+          }
+        }
+        kv.append(
+          buildKvRow(m.pgDigestLabel, detail.actionDigest, true),
+          buildKvRow(m.pgExpiryLabel, formatTimestamp(detail.expiresAt * 1000)),
+        );
+
+        statusEl = document.createElement("p");
+        statusEl.className = "muted";
+        statusEl.id = "pg-stepup-status";
+
+        body.append(p, vcode, kv, statusEl);
+      },
+      [
+        {
+          label: m.pgApproveWithPasskey,
+          variant: "primary",
+          onClick: async () => {
+            if (busy) return;
+            busy = true;
+            try {
+              statusEl.textContent = t().statusCheckingPasskey;
+              const assertion = await assertPasskeyForPassgrant(detail.webauthnOptions);
+              await api.decidePassgrantApproval(detail.approvalId, {
+                decision: "approve",
+                assertion,
+              });
+              closeDialog();
+              showToast(t().pgStepUpApprovedToast);
+              void refreshTimeline({ scrollToBottom: false });
+            } catch (error) {
+              statusEl.textContent = friendlyError(error);
+            } finally {
+              busy = false;
+            }
+          },
+        },
+        {
+          label: m.pgReject,
+          variant: "secondary",
+          onClick: async () => {
+            if (busy) return;
+            busy = true;
+            try {
+              await api.decidePassgrantApproval(detail.approvalId, { decision: "reject" });
+              closeDialog();
+              showToast(t().pgStepUpRejectedToast);
+            } catch (error) {
+              statusEl.textContent = friendlyError(error);
+            } finally {
+              busy = false;
+            }
+          },
+        },
+        {
+          label: m.pgEmergencyRevoke,
+          variant: "danger",
+          onClick: async () => {
+            if (busy) return;
+            busy = true;
+            try {
+              await api.decidePassgrantApproval(detail.approvalId, {
+                decision: "reject",
+                revokeMandate: true,
+              });
+              closeDialog();
+              showToast(t().pgStepUpRevokedToast);
+            } catch (error) {
+              statusEl.textContent = friendlyError(error);
+            } finally {
+              busy = false;
+            }
+          },
+        },
+      ],
+    );
+  } catch (error) {
+    showToast(friendlyError(error));
+  }
+}
+
 function openCliLinkDialog(initialCode = ""): void {
   if (!vault) return;
   const m = t();
@@ -1402,6 +1833,10 @@ menuDevicesBtn.addEventListener("click", () => {
   moreMenuDialog.close();
   void openDevicesDialog();
 });
+menuAgentsBtn.addEventListener("click", () => {
+  moreMenuDialog.close();
+  void openAgentsDialog();
+});
 menuCliLinkBtn.addEventListener("click", () => {
   moreMenuDialog.close();
   openCliLinkDialog();
@@ -1471,6 +1906,14 @@ async function bootstrap(): Promise<void> {
   if (params.has("share")) {
     pendingShareToken = params.get("share");
     params.delete("share");
+  }
+  if (params.has("delegate")) {
+    pendingDelegationId = params.get("delegate");
+    params.delete("delegate");
+  }
+  if (params.has("approve")) {
+    pendingApprovalId = params.get("approve");
+    params.delete("approve");
   }
   if (location.search) {
     const clean = params.toString();

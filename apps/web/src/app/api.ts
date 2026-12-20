@@ -3,6 +3,13 @@
  */
 
 import type { EcPublicKeyJwk } from "../../../../packages/protocol/src/crypto.ts";
+import type {
+  ActionSummary,
+  EcdhWrappedEnvelope,
+  PublicJwk,
+  RootMandatePayload,
+  WebAuthnAssertionPayload,
+} from "../../../../packages/protocol/src/passgrant/types.ts";
 import type { CreationOptionsJson, RequestOptionsJson } from "./webauthn.ts";
 
 export class ApiClientError extends Error {
@@ -107,6 +114,55 @@ export interface CliDeviceInfo {
   fingerprint: string;
   createdAt: number;
   lastUsedAt: number | null;
+}
+
+export interface PassgrantDelegationInfo {
+  delegationId: string;
+  agentName: string;
+  agentPublicKey: PublicJwk;
+  agentJkt: string;
+  ecdhPublicKeyRaw: string;
+  scopes: string[];
+  stepUpScopes: string[];
+  maxDepth: number;
+  ttlSeconds: number;
+  verificationCode: string;
+  expiresAt: number;
+}
+
+export interface PassgrantMandateInfo {
+  mandateId: string;
+  agentName: string;
+  agentJkt: string;
+  scopes: string[];
+  stepUpScopes: string[];
+  maxDepth: number;
+  issuedAt: number;
+  expiresAt: number;
+  expired: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface PassgrantPendingApprovalSummary {
+  approvalId: string;
+  rootMandateId: string;
+  agentName: string;
+  verificationCode: string;
+  actionDigest: string;
+  scope: string;
+  summary: ActionSummary;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface PassgrantApprovalDetail extends PassgrantPendingApprovalSummary {
+  mandateId: string;
+  agentJkt: string;
+  method: string;
+  path: string;
+  status: string;
+  webauthnOptions: RequestOptionsJson;
 }
 
 export const api = {
@@ -362,4 +418,88 @@ export const api = {
   },
 
   deleteAccount: () => requestJson<{ ok: boolean }>("DELETE", "/api/v1/account"),
+
+  // Passgrant v0.1 operator endpoints
+  getPassgrantDelegation: (id: string) =>
+    requestJson<PassgrantDelegationInfo>(
+      "GET",
+      `/api/v1/passgrant/delegations/${encodeURIComponent(id)}`,
+    ),
+
+  inspectPassgrantDelegation: (code: string) =>
+    requestJson<PassgrantDelegationInfo>("POST", "/api/v1/passgrant/delegations/inspect", {
+      code,
+    }),
+
+  preparePassgrantDelegation: (
+    id: string,
+    overrides?: {
+      scopes?: string[];
+      stepUpScopes?: string[];
+      maxDepth?: number;
+      ttlSeconds?: number;
+    },
+  ) =>
+    requestJson<{
+      payload: RootMandatePayload;
+      challenge: string;
+      wrapContext: string;
+      ecdhPublicKeyRaw: string;
+      webauthnOptions: RequestOptionsJson;
+    }>("POST", `/api/v1/passgrant/delegations/${encodeURIComponent(id)}/prepare`, overrides ?? {}),
+
+  approvePassgrantDelegation: (
+    id: string,
+    body: {
+      payload: RootMandatePayload;
+      assertion: WebAuthnAssertionPayload;
+      wrappedVmkEnvelope: EcdhWrappedEnvelope;
+      keyVersion: number;
+    },
+  ) =>
+    requestJson<{ ok: boolean; mandateId: string; agentName: string; expiresAt: number }>(
+      "POST",
+      `/api/v1/passgrant/delegations/${encodeURIComponent(id)}/approve`,
+      body,
+    ),
+
+  rejectPassgrantDelegation: (id: string) =>
+    requestJson<{ ok: boolean }>(
+      "POST",
+      `/api/v1/passgrant/delegations/${encodeURIComponent(id)}/reject`,
+      {},
+    ),
+
+  listPassgrantMandates: () =>
+    requestJson<{
+      mandates: PassgrantMandateInfo[];
+      pendingApprovals: PassgrantPendingApprovalSummary[];
+    }>("GET", "/api/v1/passgrant/mandates"),
+
+  revokePassgrantMandate: (mandateId: string) =>
+    requestJson<{ ok: boolean; mandateId: string; revokedAt: number }>(
+      "POST",
+      `/api/v1/passgrant/mandates/${encodeURIComponent(mandateId)}/revoke`,
+      {},
+    ),
+
+  getPassgrantApproval: (approvalId: string) =>
+    requestJson<PassgrantApprovalDetail>(
+      "GET",
+      `/api/v1/passgrant/approvals/${encodeURIComponent(approvalId)}`,
+    ),
+
+  decidePassgrantApproval: (
+    approvalId: string,
+    body: {
+      decision: "approve" | "reject";
+      assertion?: WebAuthnAssertionPayload;
+      revokeMandate?: boolean;
+    },
+  ) =>
+    requestJson<{ ok: boolean; approvalId: string; status: string; rootMandateId: string }>(
+      "POST",
+      `/api/v1/passgrant/approvals/${encodeURIComponent(approvalId)}/decide`,
+      body,
+    ),
 };

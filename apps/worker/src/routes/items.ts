@@ -1,5 +1,5 @@
 /**
- * Zero-knowledge items & encrypted attachments routes.
+ * Zero-knowledge items & encrypted attachments routes + shared storage helpers.
  *
  * - Supports single-blob encrypted uploads (<= 4 MiB + tag) and 4 MiB chunked
  *   encrypted uploads up to 100 MiB (25 chunks) so large images/files never hit
@@ -33,6 +33,7 @@ import {
   requireActiveScope,
   touchSession,
 } from "../auth/sessions.ts";
+import type { Env } from "../types.ts";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -56,38 +57,35 @@ function attachmentChunkObjectKey(
   return `acc/${accountId}/att/${attachmentId}/c/${chunkIndex}`;
 }
 
-/** GET /api/v1/items — lists opaque encrypted items newest-first. */
-itemRoutes.get("/items", async (c) => {
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  await touchSession(c.env, auth);
-
-  const limitParam = Number(c.req.query("limit") ?? DEFAULT_LIST_LIMIT);
-  const limit = Number.isInteger(limitParam)
-    ? Math.max(1, Math.min(MAX_LIST_LIMIT, limitParam))
-    : DEFAULT_LIST_LIMIT;
-
-  const beforeParam = c.req.query("before");
-  const before = beforeParam && /^\d+$/.test(beforeParam) ? Number(beforeParam) : null;
+export async function listAccountItems(
+  env: Env,
+  accountId: string,
+  options: { limit?: number; before?: number | null },
+) {
+  const limit =
+    options.limit !== undefined && Number.isInteger(options.limit)
+      ? Math.max(1, Math.min(MAX_LIST_LIMIT, options.limit))
+      : DEFAULT_LIST_LIMIT;
+  const before = options.before ?? null;
 
   const query =
     before !== null
-      ? c.env.DB.prepare(
+      ? env.DB.prepare(
           `SELECT id, format_version, key_version, dek_nonce, wrapped_dek, body_nonce,
                   body_ciphertext, cipher_bytes, created_at
              FROM items
             WHERE account_id = ?1 AND created_at < ?2
             ORDER BY created_at DESC, id DESC
             LIMIT ?3`,
-        ).bind(auth.accountId, before, limit)
-      : c.env.DB.prepare(
+        ).bind(accountId, before, limit)
+      : env.DB.prepare(
           `SELECT id, format_version, key_version, dek_nonce, wrapped_dek, body_nonce,
                   body_ciphertext, cipher_bytes, created_at
              FROM items
             WHERE account_id = ?1
             ORDER BY created_at DESC, id DESC
             LIMIT ?2`,
-        ).bind(auth.accountId, limit);
+        ).bind(accountId, limit);
 
   const [itemsRes, usage] = await Promise.all([
     query.all<{
@@ -101,15 +99,15 @@ itemRoutes.get("/items", async (c) => {
       cipher_bytes: number;
       created_at: number;
     }>(),
-    c.env.DB.prepare(
+    env.DB.prepare(
       `SELECT used_bytes, item_count, max_bytes, max_items FROM storage_usage WHERE account_id = ?1`,
     )
-      .bind(auth.accountId)
+      .bind(accountId)
       .first<{ used_bytes: number; item_count: number; max_bytes: number; max_items: number }>(),
   ]);
 
   const rows = itemsRes.results ?? [];
-  return c.json({
+  return {
     items: rows.map((row) => ({
       id: row.id,
       formatVersion: row.format_version,
@@ -129,25 +127,19 @@ itemRoutes.get("/items", async (c) => {
           maxItems: usage.max_items,
         }
       : null,
-  });
-});
+  };
+}
 
-/** GET /api/v1/items/:id */
-itemRoutes.get("/items/:id", async (c) => {
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  await touchSession(c.env, auth);
-
-  const itemId = c.req.param("id");
+export async function getAccountItem(env: Env, accountId: string, itemId: string) {
   if (!isUuid(itemId)) throw badRequest("invalid item id");
 
-  const row = await c.env.DB.prepare(
+  const row = await env.DB.prepare(
     `SELECT id, format_version, key_version, dek_nonce, wrapped_dek, body_nonce,
             body_ciphertext, cipher_bytes, created_at
        FROM items
       WHERE id = ?1 AND account_id = ?2`,
   )
-    .bind(itemId, auth.accountId)
+    .bind(itemId, accountId)
     .first<{
       id: string;
       format_version: number;
@@ -162,7 +154,7 @@ itemRoutes.get("/items/:id", async (c) => {
 
   if (!row) throw notFound("item not found");
 
-  return c.json({
+  return {
     item: {
       id: row.id,
       formatVersion: row.format_version,
@@ -174,45 +166,31 @@ itemRoutes.get("/items/:id", async (c) => {
       cipherBytes: row.cipher_bytes,
       createdAt: row.created_at,
     },
-  });
-});
+  };
+}
 
-/** PUT /api/v1/attachments/:id?itemId=<uuid> — uploads single-blob opaque ciphertext (<= 4 MiB). */
-itemRoutes.put("/attachments/:id", async (c) => {
-  assertSecretsConfigured(c.env);
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
-  await enforceRateLimit(c, {
-    scope: "attachment:upload",
-    limit: 600 * rateLimitScale(c.env),
-    windowMs: 60 * 60 * 1000,
-  });
-
-  const contentType = c.req.header("content-type") ?? "";
-  if (!contentType.toLowerCase().startsWith("application/octet-stream")) {
-    throw unsupportedMediaType("attachment upload requires application/octet-stream");
-  }
-
-  const attachmentId = c.req.param("id");
-  const itemId = c.req.query("itemId") ?? "";
+export async function uploadSingleAttachment(
+  env: Env,
+  accountId: string,
+  params: { attachmentId: string; itemId: string; cipherBytes: Uint8Array },
+) {
+  const { attachmentId, itemId, cipherBytes } = params;
   if (!isUuid(attachmentId) || !isUuid(itemId)) {
     throw badRequest("valid attachment id and itemId UUIDs are required");
   }
-
-  const cipherBytes = await readBoundedBytes(c.req.raw, MAX_SINGLE_ATTACHMENT_CIPHER_BYTES);
   if (cipherBytes.byteLength < TAG_BYTES + 1) {
     throw badRequest("attachment ciphertext is too small");
   }
+  if (cipherBytes.byteLength > MAX_SINGLE_ATTACHMENT_CIPHER_BYTES) {
+    throw payloadTooLarge(`body exceeds ${MAX_SINGLE_ATTACHMENT_CIPHER_BYTES} bytes`);
+  }
 
-  const globalMaxBytes = positiveIntEnv(c.env.GLOBAL_MAX_BYTES);
+  const globalMaxBytes = positiveIntEnv(env.GLOBAL_MAX_BYTES);
   const [usage, globalRow] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT used_bytes, max_bytes FROM storage_usage WHERE account_id = ?1`,
-    )
-      .bind(auth.accountId)
+    env.DB.prepare(`SELECT used_bytes, max_bytes FROM storage_usage WHERE account_id = ?1`)
+      .bind(accountId)
       .first<{ used_bytes: number; max_bytes: number }>(),
-    c.env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
+    env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
       used_bytes: number;
     }>(),
   ]);
@@ -225,67 +203,49 @@ itemRoutes.put("/attachments/:id", async (c) => {
     throw payloadTooLarge("service storage quota exceeded", "GLOBAL_QUOTA_EXCEEDED");
   }
 
-  const objectKey = attachmentObjectKey(auth.accountId, attachmentId);
+  const objectKey = attachmentObjectKey(accountId, attachmentId);
   const now = nowMs();
 
-  await c.env.MEDIA.put(objectKey, cipherBytes, {
+  await env.MEDIA.put(objectKey, cipherBytes, {
     httpMetadata: { contentType: "application/octet-stream" },
   });
 
   try {
-    await c.env.DB.batch([
-      c.env.DB.prepare(
+    await env.DB.batch([
+      env.DB.prepare(
         `INSERT INTO attachments (id, item_id, account_id, object_key, cipher_bytes, chunk_count, state, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 1, 'uploaded', ?6)`,
-      ).bind(attachmentId, itemId, auth.accountId, objectKey, cipherBytes.byteLength, now),
-      c.env.DB.prepare(
+      ).bind(attachmentId, itemId, accountId, objectKey, cipherBytes.byteLength, now),
+      env.DB.prepare(
         `UPDATE storage_usage SET used_bytes = used_bytes + ?1 WHERE account_id = ?2`,
-      ).bind(cipherBytes.byteLength, auth.accountId),
-      c.env.DB.prepare(
-        `UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`,
-      ).bind(cipherBytes.byteLength),
+      ).bind(cipherBytes.byteLength, accountId),
+      env.DB.prepare(`UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`).bind(
+        cipherBytes.byteLength,
+      ),
     ]);
   } catch {
-    await deleteR2OrQueue(c.env, [objectKey]);
+    await deleteR2OrQueue(env, [objectKey]);
     throw conflict("attachment id already exists");
   }
 
-  return c.json({ ok: true, id: attachmentId, cipherBytes: cipherBytes.byteLength }, 201);
-});
+  return { ok: true, id: attachmentId, cipherBytes: cipherBytes.byteLength };
+}
 
-/**
- * PUT /api/v1/attachments/:id/chunks/:index?itemId=<uuid>&chunkCount=<N>
- * Uploads one encrypted 4 MiB chunk (for attachments up to 100 MiB).
- */
-itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
-  assertSecretsConfigured(c.env);
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
-  await enforceRateLimit(c, {
-    scope: "attachment:chunk",
-    limit: 2000 * rateLimitScale(c.env),
-    windowMs: 60 * 60 * 1000,
-  });
-
-  const contentType = c.req.header("content-type") ?? "";
-  if (!contentType.toLowerCase().startsWith("application/octet-stream")) {
-    throw unsupportedMediaType("chunk upload requires application/octet-stream");
-  }
-
-  const attachmentId = c.req.param("id");
-  const indexRaw = c.req.param("index");
-  const itemId = c.req.query("itemId") ?? "";
-  const chunkCountRaw = c.req.query("chunkCount") ?? "";
-
+export async function uploadChunkedAttachment(
+  env: Env,
+  accountId: string,
+  params: {
+    attachmentId: string;
+    itemId: string;
+    chunkIndex: number;
+    chunkCount: number;
+    cipherBytes: Uint8Array;
+  },
+) {
+  const { attachmentId, itemId, chunkIndex, chunkCount, cipherBytes } = params;
   if (!isUuid(attachmentId) || !isUuid(itemId)) {
     throw badRequest("valid attachment id and itemId UUIDs are required");
   }
-  if (!/^\d+$/.test(indexRaw) || !/^\d+$/.test(chunkCountRaw)) {
-    throw badRequest("valid chunk index and chunkCount are required");
-  }
-  const chunkIndex = Number(indexRaw);
-  const chunkCount = Number(chunkCountRaw);
   if (
     !Number.isInteger(chunkCount) ||
     chunkCount < 1 ||
@@ -296,25 +256,22 @@ itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
   ) {
     throw badRequest("chunk index or chunkCount out of allowed range");
   }
-
-  const cipherBytes = await readBoundedBytes(c.req.raw, ATTACHMENT_CHUNK_CIPHER_BYTES);
   if (cipherBytes.byteLength < TAG_BYTES + 1) {
     throw badRequest("chunk ciphertext is too small");
   }
+  if (cipherBytes.byteLength > ATTACHMENT_CHUNK_CIPHER_BYTES) {
+    throw payloadTooLarge(`body exceeds ${ATTACHMENT_CHUNK_CIPHER_BYTES} bytes`);
+  }
 
-  const globalMaxBytes = positiveIntEnv(c.env.GLOBAL_MAX_BYTES);
+  const globalMaxBytes = positiveIntEnv(env.GLOBAL_MAX_BYTES);
   const [usage, globalRow, existingAtt] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT used_bytes, max_bytes FROM storage_usage WHERE account_id = ?1`,
-    )
-      .bind(auth.accountId)
+    env.DB.prepare(`SELECT used_bytes, max_bytes FROM storage_usage WHERE account_id = ?1`)
+      .bind(accountId)
       .first<{ used_bytes: number; max_bytes: number }>(),
-    c.env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
+    env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
       used_bytes: number;
     }>(),
-    c.env.DB.prepare(
-      `SELECT item_id, account_id, chunk_count, state FROM attachments WHERE id = ?1`,
-    )
+    env.DB.prepare(`SELECT item_id, account_id, chunk_count, state FROM attachments WHERE id = ?1`)
       .bind(attachmentId)
       .first<{ item_id: string; account_id: string; chunk_count: number; state: string }>(),
   ]);
@@ -329,7 +286,7 @@ itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
 
   if (existingAtt) {
     if (
-      existingAtt.account_id !== auth.accountId ||
+      existingAtt.account_id !== accountId ||
       existingAtt.item_id !== itemId ||
       existingAtt.state !== "uploaded" ||
       existingAtt.chunk_count !== chunkCount
@@ -338,11 +295,11 @@ itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
     }
   }
 
-  const chunkKey = attachmentChunkObjectKey(auth.accountId, attachmentId, chunkIndex);
-  const parentObjectKey = attachmentObjectKey(auth.accountId, attachmentId);
+  const chunkKey = attachmentChunkObjectKey(accountId, attachmentId, chunkIndex);
+  const parentObjectKey = attachmentObjectKey(accountId, attachmentId);
   const now = nowMs();
 
-  await c.env.MEDIA.put(chunkKey, cipherBytes, {
+  await env.MEDIA.put(chunkKey, cipherBytes, {
     httpMetadata: { contentType: "application/octet-stream" },
   });
 
@@ -350,57 +307,53 @@ itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
     const statements: D1PreparedStatement[] = [];
     if (!existingAtt) {
       statements.push(
-        c.env.DB.prepare(
+        env.DB.prepare(
           `INSERT INTO attachments (id, item_id, account_id, object_key, cipher_bytes, chunk_count, state, created_at)
            VALUES (?1, ?2, ?3, ?4, 0, ?5, 'uploaded', ?6)
            ON CONFLICT(id) DO NOTHING`,
-        ).bind(attachmentId, itemId, auth.accountId, parentObjectKey, chunkCount, now),
+        ).bind(attachmentId, itemId, accountId, parentObjectKey, chunkCount, now),
       );
     }
     statements.push(
-      c.env.DB.prepare(
+      env.DB.prepare(
         `INSERT INTO attachment_chunks (attachment_id, chunk_index, account_id, object_key, cipher_bytes, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-      ).bind(attachmentId, chunkIndex, auth.accountId, chunkKey, cipherBytes.byteLength, now),
-      c.env.DB.prepare(
+      ).bind(attachmentId, chunkIndex, accountId, chunkKey, cipherBytes.byteLength, now),
+      env.DB.prepare(
         `UPDATE attachments SET cipher_bytes = cipher_bytes + ?1 WHERE id = ?2 AND account_id = ?3`,
-      ).bind(cipherBytes.byteLength, attachmentId, auth.accountId),
-      c.env.DB.prepare(
+      ).bind(cipherBytes.byteLength, attachmentId, accountId),
+      env.DB.prepare(
         `UPDATE storage_usage SET used_bytes = used_bytes + ?1 WHERE account_id = ?2`,
-      ).bind(cipherBytes.byteLength, auth.accountId),
-      c.env.DB.prepare(
-        `UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`,
-      ).bind(cipherBytes.byteLength),
+      ).bind(cipherBytes.byteLength, accountId),
+      env.DB.prepare(`UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`).bind(
+        cipherBytes.byteLength,
+      ),
     );
-    await c.env.DB.batch(statements);
+    await env.DB.batch(statements);
   } catch {
-    await deleteR2OrQueue(c.env, [chunkKey]);
+    await deleteR2OrQueue(env, [chunkKey]);
     throw conflict("chunk already uploaded");
   }
 
-  return c.json(
-    { ok: true, id: attachmentId, chunkIndex, cipherBytes: cipherBytes.byteLength },
-    201,
-  );
-});
+  return { ok: true, id: attachmentId, chunkIndex, cipherBytes: cipherBytes.byteLength };
+}
 
-/** GET /api/v1/attachments/:id — streams single-blob opaque ciphertext to authenticated owner. */
-itemRoutes.get("/attachments/:id", async (c) => {
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-
-  const attachmentId = c.req.param("id");
+export async function downloadSingleAttachment(
+  env: Env,
+  accountId: string,
+  attachmentId: string,
+): Promise<Response> {
   if (!isUuid(attachmentId)) throw badRequest("invalid attachment id");
 
-  const row = await c.env.DB.prepare(
+  const row = await env.DB.prepare(
     `SELECT object_key FROM attachments WHERE id = ?1 AND account_id = ?2`,
   )
-    .bind(attachmentId, auth.accountId)
+    .bind(attachmentId, accountId)
     .first<{ object_key: string }>();
 
   if (!row) throw notFound("attachment not found");
 
-  const obj = await c.env.MEDIA.get(row.object_key);
+  const obj = await env.MEDIA.get(row.object_key);
   if (!obj) throw notFound("attachment data not found");
 
   return new Response(obj.body, {
@@ -410,30 +363,29 @@ itemRoutes.get("/attachments/:id", async (c) => {
       "content-length": String(obj.size),
     },
   });
-});
+}
 
-/** GET /api/v1/attachments/:id/chunks/:index — streams one chunk to authenticated owner. */
-itemRoutes.get("/attachments/:id/chunks/:index", async (c) => {
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-
-  const attachmentId = c.req.param("id");
-  const indexRaw = c.req.param("index");
+export async function downloadChunkedAttachment(
+  env: Env,
+  accountId: string,
+  attachmentId: string,
+  indexRaw: string,
+): Promise<Response> {
   if (!isUuid(attachmentId) || !/^\d+$/.test(indexRaw)) {
     throw badRequest("invalid attachment id or chunk index");
   }
   const chunkIndex = Number(indexRaw);
 
-  const row = await c.env.DB.prepare(
+  const row = await env.DB.prepare(
     `SELECT object_key FROM attachment_chunks
       WHERE attachment_id = ?1 AND chunk_index = ?2 AND account_id = ?3`,
   )
-    .bind(attachmentId, chunkIndex, auth.accountId)
+    .bind(attachmentId, chunkIndex, accountId)
     .first<{ object_key: string }>();
 
   if (!row) throw notFound("attachment chunk not found");
 
-  const obj = await c.env.MEDIA.get(row.object_key);
+  const obj = await env.MEDIA.get(row.object_key);
   if (!obj) throw notFound("attachment chunk data not found");
 
   return new Response(obj.body, {
@@ -443,25 +395,13 @@ itemRoutes.get("/attachments/:id/chunks/:index", async (c) => {
       "content-length": String(obj.size),
     },
   });
-});
+}
 
-/** POST /api/v1/items — stores a new opaque encrypted item and commits its attachments. */
-itemRoutes.post("/items", async (c) => {
-  assertSecretsConfigured(c.env);
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
-  await enforceRateLimit(c, {
-    scope: "item:create",
-    limit: 300 * rateLimitScale(c.env),
-    windowMs: 60 * 60 * 1000,
-  });
-
-  const body = await readJson<Record<string, unknown>>(
-    c.req.raw,
-    Math.ceil((MAX_ITEM_BODY_CIPHER_BYTES * 4) / 3) + 16_384,
-  );
-
+export async function createAccountItem(
+  env: Env,
+  accountId: string,
+  body: Record<string, unknown>,
+) {
   const id = body["id"];
   if (typeof id !== "string" || !isUuid(id)) {
     throw badRequest("valid UUID id is required");
@@ -499,16 +439,15 @@ itemRoutes.post("/items", async (c) => {
   }
   const uniqueAttachmentIds = Array.from(new Set(attachmentIds));
 
-  // Verify every referenced attachment is uploaded & complete (all chunks present if chunked)
   if (uniqueAttachmentIds.length > 0) {
     const placeholders = uniqueAttachmentIds.map((_, i) => `?${i + 3}`).join(",");
-    const attRows = await c.env.DB.prepare(
+    const attRows = await env.DB.prepare(
       `SELECT a.id, a.chunk_count,
               (SELECT COUNT(*) FROM attachment_chunks ac WHERE ac.attachment_id = a.id) AS uploaded_chunks
          FROM attachments a
         WHERE a.account_id = ?1 AND a.item_id = ?2 AND a.state = 'uploaded' AND a.id IN (${placeholders})`,
     )
-      .bind(auth.accountId, id, ...uniqueAttachmentIds)
+      .bind(accountId, id, ...uniqueAttachmentIds)
       .all<{ id: string; chunk_count: number; uploaded_chunks: number }>();
 
     const results = attRows.results ?? [];
@@ -516,22 +455,20 @@ itemRoutes.post("/items", async (c) => {
       throw badRequest("one or more attachments were not uploaded for this item");
     }
     for (const row of results) {
-      // Single-blob uploads have chunk_count = 1 and uploaded_chunks = 0;
-      // chunked uploads must have uploaded_chunks === chunk_count.
       if (row.chunk_count > 1 && row.uploaded_chunks !== row.chunk_count) {
         throw badRequest("attachment upload incomplete: missing chunks");
       }
     }
   }
 
-  const globalMaxBytes = positiveIntEnv(c.env.GLOBAL_MAX_BYTES);
+  const globalMaxBytes = positiveIntEnv(env.GLOBAL_MAX_BYTES);
   const [usage, globalRow] = await Promise.all([
-    c.env.DB.prepare(
+    env.DB.prepare(
       `SELECT used_bytes, item_count, max_bytes, max_items FROM storage_usage WHERE account_id = ?1`,
     )
-      .bind(auth.accountId)
+      .bind(accountId)
       .first<{ used_bytes: number; item_count: number; max_bytes: number; max_items: number }>(),
-    c.env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
+    env.DB.prepare(`SELECT used_bytes FROM global_usage WHERE id = 1`).first<{
       used_bytes: number;
     }>(),
   ]);
@@ -549,14 +486,14 @@ itemRoutes.post("/items", async (c) => {
 
   const now = nowMs();
   const statements: D1PreparedStatement[] = [
-    c.env.DB.prepare(
+    env.DB.prepare(
       `INSERT INTO items
          (id, account_id, format_version, key_version, dek_nonce, wrapped_dek,
           body_nonce, body_ciphertext, cipher_bytes, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
     ).bind(
       id,
-      auth.accountId,
+      accountId,
       formatVersion,
       keyVersion,
       toArrayBuffer(dekNonce),
@@ -566,81 +503,72 @@ itemRoutes.post("/items", async (c) => {
       bodyCiphertext.byteLength,
       now,
     ),
-    c.env.DB.prepare(
+    env.DB.prepare(
       `UPDATE storage_usage
           SET used_bytes = used_bytes + ?1,
               item_count = item_count + 1
         WHERE account_id = ?2`,
-    ).bind(bodyCiphertext.byteLength, auth.accountId),
-    c.env.DB.prepare(`UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`).bind(
+    ).bind(bodyCiphertext.byteLength, accountId),
+    env.DB.prepare(`UPDATE global_usage SET used_bytes = used_bytes + ?1 WHERE id = 1`).bind(
       bodyCiphertext.byteLength,
     ),
   ];
 
   for (const attId of uniqueAttachmentIds) {
     statements.push(
-      c.env.DB.prepare(
+      env.DB.prepare(
         `UPDATE attachments SET state = 'committed'
           WHERE id = ?1 AND account_id = ?2 AND item_id = ?3`,
-      ).bind(attId, auth.accountId, id),
+      ).bind(attId, accountId, id),
     );
   }
 
   try {
-    await c.env.DB.batch(statements);
+    await env.DB.batch(statements);
   } catch {
     throw conflict("item id already exists");
   }
 
-  return c.json(
-    {
-      ok: true,
-      item: {
-        id,
-        formatVersion,
-        keyVersion,
-        dekNonce: bytesToBase64Url(dekNonce),
-        wrappedDek: bytesToBase64Url(wrappedDek),
-        bodyNonce: bytesToBase64Url(bodyNonce),
-        bodyCiphertext: bytesToBase64Url(bodyCiphertext),
-        cipherBytes: bodyCiphertext.byteLength,
-        createdAt: now,
-      },
+  return {
+    ok: true,
+    item: {
+      id,
+      formatVersion,
+      keyVersion,
+      dekNonce: bytesToBase64Url(dekNonce),
+      wrappedDek: bytesToBase64Url(wrappedDek),
+      bodyNonce: bytesToBase64Url(bodyNonce),
+      bodyCiphertext: bytesToBase64Url(bodyCiphertext),
+      cipherBytes: bodyCiphertext.byteLength,
+      createdAt: now,
     },
-    201,
-  );
-});
+  };
+}
 
-/** DELETE /api/v1/items/:id — immediate physical deletion in D1 + R2 (single & chunked). */
-itemRoutes.delete("/items/:id", async (c) => {
-  const auth = await requireAuth(c);
-  requireActiveScope(auth);
-  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
-
-  const itemId = c.req.param("id");
+export async function deleteAccountItem(env: Env, accountId: string, itemId: string) {
   if (!isUuid(itemId)) throw badRequest("invalid item id");
 
-  const item = await c.env.DB.prepare(
+  const item = await env.DB.prepare(
     `SELECT cipher_bytes FROM items WHERE id = ?1 AND account_id = ?2`,
   )
-    .bind(itemId, auth.accountId)
+    .bind(itemId, accountId)
     .first<{ cipher_bytes: number }>();
 
   if (!item) throw notFound("item not found");
 
   const [attachments, chunks] = await Promise.all([
-    c.env.DB.prepare(
+    env.DB.prepare(
       `SELECT id, object_key, cipher_bytes FROM attachments WHERE item_id = ?1 AND account_id = ?2`,
     )
-      .bind(itemId, auth.accountId)
+      .bind(itemId, accountId)
       .all<{ id: string; object_key: string; cipher_bytes: number }>(),
-    c.env.DB.prepare(
+    env.DB.prepare(
       `SELECT ac.object_key
          FROM attachment_chunks ac
          JOIN attachments a ON a.id = ac.attachment_id
         WHERE a.item_id = ?1 AND a.account_id = ?2`,
     )
-      .bind(itemId, auth.accountId)
+      .bind(itemId, accountId)
       .all<{ object_key: string }>(),
   ]);
 
@@ -648,31 +576,151 @@ itemRoutes.delete("/items/:id", async (c) => {
   const chunkRows = chunks.results ?? [];
   const totalBytes = item.cipher_bytes + attRows.reduce((sum, r) => sum + r.cipher_bytes, 0);
 
-  await c.env.DB.batch([
-    c.env.DB.prepare(`DELETE FROM attachments WHERE item_id = ?1 AND account_id = ?2`).bind(
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM attachments WHERE item_id = ?1 AND account_id = ?2`).bind(
       itemId,
-      auth.accountId,
+      accountId,
     ),
-    c.env.DB.prepare(`DELETE FROM items WHERE id = ?1 AND account_id = ?2`).bind(
-      itemId,
-      auth.accountId,
-    ),
-    c.env.DB.prepare(
+    env.DB.prepare(`DELETE FROM items WHERE id = ?1 AND account_id = ?2`).bind(itemId, accountId),
+    env.DB.prepare(
       `UPDATE storage_usage
           SET used_bytes = MAX(0, used_bytes - ?1),
               item_count = MAX(0, item_count - 1)
         WHERE account_id = ?2`,
-    ).bind(totalBytes, auth.accountId),
-    c.env.DB.prepare(
+    ).bind(totalBytes, accountId),
+    env.DB.prepare(
       `UPDATE global_usage SET used_bytes = MAX(0, used_bytes - ?1) WHERE id = 1`,
     ).bind(totalBytes),
   ]);
 
-  const r2Keys = [
-    ...attRows.map((r) => r.object_key),
-    ...chunkRows.map((r) => r.object_key),
-  ];
-  await deleteR2OrQueue(c.env, r2Keys);
+  const r2Keys = [...attRows.map((r) => r.object_key), ...chunkRows.map((r) => r.object_key)];
+  await deleteR2OrQueue(env, r2Keys);
 
-  return c.json({ ok: true, deletedId: itemId });
+  return { ok: true, deletedId: itemId };
+}
+
+/** GET /api/v1/items — lists opaque encrypted items newest-first. */
+itemRoutes.get("/items", async (c) => {
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  await touchSession(c.env, auth);
+
+  const limitParam = Number(c.req.query("limit") ?? DEFAULT_LIST_LIMIT);
+  const beforeParam = c.req.query("before");
+  const before = beforeParam && /^\d+$/.test(beforeParam) ? Number(beforeParam) : null;
+
+  return c.json(await listAccountItems(c.env, auth.accountId, { limit: limitParam, before }));
+});
+
+/** GET /api/v1/items/:id */
+itemRoutes.get("/items/:id", async (c) => {
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  await touchSession(c.env, auth);
+
+  return c.json(await getAccountItem(c.env, auth.accountId, c.req.param("id")));
+});
+
+/** PUT /api/v1/attachments/:id?itemId=<uuid> — uploads single-blob opaque ciphertext (<= 4 MiB). */
+itemRoutes.put("/attachments/:id", async (c) => {
+  assertSecretsConfigured(c.env);
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
+  await enforceRateLimit(c, {
+    scope: "attachment:upload",
+    limit: 600 * rateLimitScale(c.env),
+    windowMs: 60 * 60 * 1000,
+  });
+
+  const contentType = c.req.header("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/octet-stream")) {
+    throw unsupportedMediaType("attachment upload requires application/octet-stream");
+  }
+
+  const cipherBytes = await readBoundedBytes(c.req.raw, MAX_SINGLE_ATTACHMENT_CIPHER_BYTES);
+  const result = await uploadSingleAttachment(c.env, auth.accountId, {
+    attachmentId: c.req.param("id"),
+    itemId: c.req.query("itemId") ?? "",
+    cipherBytes,
+  });
+  return c.json(result, 201);
+});
+
+/**
+ * PUT /api/v1/attachments/:id/chunks/:index?itemId=<uuid>&chunkCount=<N>
+ * Uploads one encrypted 4 MiB chunk (for attachments up to 100 MiB).
+ */
+itemRoutes.put("/attachments/:id/chunks/:index", async (c) => {
+  assertSecretsConfigured(c.env);
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
+  await enforceRateLimit(c, {
+    scope: "attachment:chunk",
+    limit: 2000 * rateLimitScale(c.env),
+    windowMs: 60 * 60 * 1000,
+  });
+
+  const contentType = c.req.header("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/octet-stream")) {
+    throw unsupportedMediaType("chunk upload requires application/octet-stream");
+  }
+
+  const indexRaw = c.req.param("index");
+  const chunkCountRaw = c.req.query("chunkCount") ?? "";
+  if (!/^\d+$/.test(indexRaw) || !/^\d+$/.test(chunkCountRaw)) {
+    throw badRequest("valid chunk index and chunkCount are required");
+  }
+
+  const cipherBytes = await readBoundedBytes(c.req.raw, ATTACHMENT_CHUNK_CIPHER_BYTES);
+  const result = await uploadChunkedAttachment(c.env, auth.accountId, {
+    attachmentId: c.req.param("id"),
+    itemId: c.req.query("itemId") ?? "",
+    chunkIndex: Number(indexRaw),
+    chunkCount: Number(chunkCountRaw),
+    cipherBytes,
+  });
+  return c.json(result, 201);
+});
+
+/** GET /api/v1/attachments/:id — streams single-blob opaque ciphertext to authenticated owner. */
+itemRoutes.get("/attachments/:id", async (c) => {
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  return downloadSingleAttachment(c.env, auth.accountId, c.req.param("id"));
+});
+
+/** GET /api/v1/attachments/:id/chunks/:index — streams one chunk to authenticated owner. */
+itemRoutes.get("/attachments/:id/chunks/:index", async (c) => {
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  return downloadChunkedAttachment(c.env, auth.accountId, c.req.param("id"), c.req.param("index"));
+});
+
+/** POST /api/v1/items — stores a new opaque encrypted item and commits its attachments. */
+itemRoutes.post("/items", async (c) => {
+  assertSecretsConfigured(c.env);
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
+  await enforceRateLimit(c, {
+    scope: "item:create",
+    limit: 300 * rateLimitScale(c.env),
+    windowMs: 60 * 60 * 1000,
+  });
+
+  const body = await readJson<Record<string, unknown>>(
+    c.req.raw,
+    Math.ceil((MAX_ITEM_BODY_CIPHER_BYTES * 4) / 3) + 16_384,
+  );
+  return c.json(await createAccountItem(c.env, auth.accountId, body), 201);
+});
+
+/** DELETE /api/v1/items/:id — immediate physical deletion in D1 + R2 (single & chunked). */
+itemRoutes.delete("/items/:id", async (c) => {
+  const auth = await requireAuth(c);
+  requireActiveScope(auth);
+  assertWriteRequestAllowed(c.req.raw, auth.via, c.env);
+  return c.json(await deleteAccountItem(c.env, auth.accountId, c.req.param("id")));
 });

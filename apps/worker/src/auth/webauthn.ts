@@ -171,6 +171,7 @@ export async function buildRegistrationOptions(
     userName: options.displayLabel,
     userDisplayName: options.displayLabel,
     attestationType: "none",
+    supportedAlgorithmIDs: [-7, -8, -35, -257],
     excludeCredentials: options.existingCredentialIds.map((id) => ({ id })),
     authenticatorSelection: {
       residentKey: "required",

@@ -30,6 +30,7 @@ export interface Messages {
   moreMenuAria: string;
   menuSearch: string;
   menuDevices: string;
+  menuAgents: string;
   menuCliLink: string;
   menuLogout: string;
   menuDeleteAccount: string;
@@ -106,6 +107,46 @@ export interface Messages {
   deleteAccountBody: string;
   deleteAccountConfirm: string;
   accountDeletedToast: string;
+  // Passgrant Agent Access & Approvals
+  agentsDialogTitle: string;
+  agentsPendingApprovalsHeading: string;
+  agentsActiveHeading: string;
+  agentsNone: string;
+  agentsRevokeNow: string;
+  agentsRevokedToast: (name: string) => string;
+  agentsInspectHeading: string;
+  agentsInspectPlaceholder: string;
+  agentsInspectBtn: string;
+  agentsReviewBtn: string;
+  agentsExpiresLabel: (ts: string) => string;
+  agentsLastUsedLabel: (ts: string) => string;
+  agentsNeverUsed: string;
+  agentsDepthLabel: (maxDepth: number) => string;
+  agentsDelegateGateNotice: string;
+  agentsApproveGateNotice: string;
+  pgVcodeLabel: string;
+  pgDelegateTitle: string;
+  pgDelegateBody: string;
+  pgAgentNameLabel: string;
+  pgAgentKeyLabel: string;
+  pgDirectScopesLabel: string;
+  pgStepUpScopesLabel: string;
+  pgExpiryLabel: string;
+  pgMaxDepthLabel: string;
+  pgApproveWithPasskey: string;
+  pgReject: string;
+  pgDelegateApprovedToast: (name: string) => string;
+  pgDelegateRejectedToast: string;
+  pgStepUpTitle: string;
+  pgStepUpBody: string;
+  pgActionLabel: string;
+  pgTargetLabel: string;
+  pgDigestLabel: string;
+  pgEmergencyRevoke: string;
+  pgStepUpApprovedToast: string;
+  pgStepUpRejectedToast: string;
+  pgStepUpRevokedToast: string;
+  pgAlreadyDecided: (status: string) => string;
 }
 
 const JA: Messages = {
@@ -127,6 +168,7 @@ const JA: Messages = {
   moreMenuAria: "その他の操作",
   menuSearch: "端末内で検索",
   menuDevices: "パスキー・端末管理",
+  menuAgents: "AI エージェント連携",
   menuCliLink: "CLI 端末を承認",
   menuLogout: "ログアウト",
   menuDeleteAccount: "アカウントを削除",
@@ -210,6 +252,47 @@ const JA: Messages = {
     "すべての暗号化済み投稿・添付ファイル・パスキー・CLI 端末連携をサーバーから即時物理削除します。この操作は元に戻せません。",
   deleteAccountConfirm: "パスキー確認して削除",
   accountDeletedToast: "アカウントを削除しました",
+  agentsDialogTitle: "AI エージェント連携",
+  agentsPendingApprovalsHeading: "承認待ちの高リスク操作",
+  agentsActiveHeading: "有効な委任 (Passgrant)",
+  agentsNone: "連携中の AI エージェントはありません。",
+  agentsRevokeNow: "即時失効",
+  agentsRevokedToast: (name) => `${name} と配下のサブエージェントを即時失効しました`,
+  agentsInspectHeading: "確認コードで委任を承認",
+  agentsInspectPlaceholder: "XXXX-XXXX または dlg_...",
+  agentsInspectBtn: "確認",
+  agentsReviewBtn: "確認する",
+  agentsExpiresLabel: (ts) => `期限 ${ts}`,
+  agentsLastUsedLabel: (ts) => `最終利用 ${ts}`,
+  agentsNeverUsed: "未使用",
+  agentsDepthLabel: (d) => `子委任 最大${d}段`,
+  agentsDelegateGateNotice: "AI エージェントの委任リクエストがあります。パスキーで開いて確認してください。",
+  agentsApproveGateNotice: "AI エージェントからの高リスク操作の承認リクエストがあります。パスキーで開いて確認してください。",
+  pgVcodeLabel: "確認コード",
+  pgDelegateTitle: "AI エージェントへの委任を承認",
+  pgDelegateBody:
+    "確認コードがエージェント側の表示と一致しているか確認してください。承認するとパスキー (UV=1) で署名し、Vault 鍵を ECDH 暗号化で直接受け渡します。",
+  pgAgentNameLabel: "エージェント名",
+  pgAgentKeyLabel: "公開鍵フィンガープリント (JKT)",
+  pgDirectScopesLabel: "通常権限",
+  pgStepUpScopesLabel: "毎回パスキー承認が必要な権限 (Step-Up)",
+  pgExpiryLabel: "有効期限（自動延長なし）",
+  pgMaxDepthLabel: "サブエージェント縮小委任",
+  pgApproveWithPasskey: "パスキーで承認",
+  pgReject: "拒否",
+  pgDelegateApprovedToast: (name) => `${name} への委任を承認しました`,
+  pgDelegateRejectedToast: "委任リクエストを拒否しました",
+  pgStepUpTitle: "高リスク操作をパスキー承認",
+  pgStepUpBody:
+    "確認コードと操作内容が意図したものと一致しているか確認してください。パスキー (UV=1) で署名すると 1 回限り実行されます。",
+  pgActionLabel: "操作内容",
+  pgTargetLabel: "対象リソース",
+  pgDigestLabel: "署名対象ダイジェスト (actionDigest)",
+  pgEmergencyRevoke: "拒否してエージェントを即時失効",
+  pgStepUpApprovedToast: "操作を承認しました",
+  pgStepUpRejectedToast: "操作を拒否しました",
+  pgStepUpRevokedToast: "操作を拒否し、エージェントを即時失効しました",
+  pgAlreadyDecided: (status) => `このリクエストは処理済みです (${status})`,
 };
 
 const EN: Messages = {
@@ -231,6 +314,7 @@ const EN: Messages = {
   moreMenuAria: "More actions",
   menuSearch: "Local search",
   menuDevices: "Passkeys & devices",
+  menuAgents: "Agent access",
   menuCliLink: "Approve CLI device",
   menuLogout: "Sign out",
   menuDeleteAccount: "Delete account",
@@ -314,6 +398,47 @@ const EN: Messages = {
     "All encrypted items, attachments, passkeys, and linked CLI devices will be physically deleted immediately. This cannot be undone.",
   deleteAccountConfirm: "Confirm with passkey & delete",
   accountDeletedToast: "Account deleted",
+  agentsDialogTitle: "Agent access",
+  agentsPendingApprovalsHeading: "Pending high-risk approvals",
+  agentsActiveHeading: "Active delegations (Passgrant)",
+  agentsNone: "No AI agents are currently delegated.",
+  agentsRevokeNow: "Revoke",
+  agentsRevokedToast: (name) => `Immediately revoked ${name} and all sub-agents`,
+  agentsInspectHeading: "Approve delegation by code",
+  agentsInspectPlaceholder: "XXXX-XXXX or dlg_...",
+  agentsInspectBtn: "Inspect",
+  agentsReviewBtn: "Review",
+  agentsExpiresLabel: (ts) => `Expires ${ts}`,
+  agentsLastUsedLabel: (ts) => `Last used ${ts}`,
+  agentsNeverUsed: "Never used",
+  agentsDepthLabel: (d) => `Max sub-depth ${d}`,
+  agentsDelegateGateNotice: "An AI agent delegation request is waiting. Unlock with your passkey to review.",
+  agentsApproveGateNotice: "A high-risk agent approval request is waiting. Unlock with your passkey to review.",
+  pgVcodeLabel: "Verification code",
+  pgDelegateTitle: "Approve AI agent delegation",
+  pgDelegateBody:
+    "Confirm the verification code matches your agent terminal. Approving signs a Root Mandate with your passkey (UV=1) and wraps your vault key directly via ECDH.",
+  pgAgentNameLabel: "Agent name",
+  pgAgentKeyLabel: "Agent key thumbprint (JKT)",
+  pgDirectScopesLabel: "Direct scopes",
+  pgStepUpScopesLabel: "Step-up scopes (passkey required each time)",
+  pgExpiryLabel: "Expires (no auto-renewal)",
+  pgMaxDepthLabel: "Sub-agent attenuation depth",
+  pgApproveWithPasskey: "Approve with passkey",
+  pgReject: "Reject",
+  pgDelegateApprovedToast: (name) => `Approved delegation for ${name}`,
+  pgDelegateRejectedToast: "Delegation request rejected",
+  pgStepUpTitle: "Approve high-risk action",
+  pgStepUpBody:
+    "Confirm the verification code and target match your intent. Signing with your passkey (UV=1) issues a single-use Approval-Proof.",
+  pgActionLabel: "Action",
+  pgTargetLabel: "Resource",
+  pgDigestLabel: "Action digest (WYSIWYS challenge)",
+  pgEmergencyRevoke: "Reject & revoke agent now",
+  pgStepUpApprovedToast: "Action approved",
+  pgStepUpRejectedToast: "Action rejected",
+  pgStepUpRevokedToast: "Action rejected and agent immediately revoked",
+  pgAlreadyDecided: (status) => `This request has already been finalized (${status})`,
 };
 
 const DICT: Record<Lang, Messages> = { ja: JA, en: EN };

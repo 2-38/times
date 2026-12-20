@@ -71,6 +71,39 @@ const webManifest = await manifestRes.json();
 assert.equal(webManifest.name, "times");
 assert.equal(webManifest.share_target?.action, "/share-target");
 
+const skillRes = await checkHeaders("/SKILL.md", "other");
+const skillText = await skillRes.text();
+assert.ok(skillText.includes("times-mcp"), "SKILL.md missing times-mcp guide");
+assert.ok(skillText.includes("passgrant"), "SKILL.md missing passgrant guide");
+assert.equal(skillRes.headers.get("cache-control"), "no-store, no-transform");
+
+const wellKnownMcpRes = await checkHeaders("/.well-known/mcp.json", "api");
+const wellKnownMcp = await wellKnownMcpRes.json();
+assert.equal(wellKnownMcp.name, "times-mcp");
+assert.equal(wellKnownMcp.endpoint, `${origin}/mcp`);
+
+const mcpInitRes = await fetch(`${origin}/mcp`, {
+  method: "POST",
+  redirect: "error",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+});
+assert.equal(mcpInitRes.status, 200);
+assert.equal(mcpInitRes.headers.get("cache-control"), "no-store, no-transform");
+assert.ok((mcpInitRes.headers.get("content-security-policy") || "").includes("default-src 'none'"));
+const mcpInit = await mcpInitRes.json();
+assert.equal(mcpInit.result?.serverInfo?.name, "times-mcp");
+
+const mcpSkillRes = await fetch(`${origin}/mcp`, {
+  method: "POST",
+  redirect: "error",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "skills/get", params: { name: "times" } }),
+});
+assert.equal(mcpSkillRes.status, 200);
+const mcpSkill = await mcpSkillRes.json();
+assert.equal(mcpSkill.result?.skill?.content, skillText);
+
 const verifyResult = await verifyDeployment({ origin });
 assert.equal(verifyResult.verified, true);
 

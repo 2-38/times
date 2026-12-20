@@ -9,6 +9,7 @@
 
 import { fromBase64Url, toBase64Url } from "../../../../packages/protocol/src/base64url.ts";
 import { PRF_INPUT_V1 } from "../../../../packages/protocol/src/crypto.ts";
+import type { WebAuthnAssertionPayload } from "../../../../packages/protocol/src/passgrant/types.ts";
 import { t } from "./i18n.ts";
 
 export interface CreationOptionsJson {
@@ -221,4 +222,47 @@ export async function assertPasskeyWithPrf(
     prfOutput: readPrfOutput(credential),
     dto: credentialToDto(credential),
   };
+}
+
+/**
+ * Performs a WebAuthn assertion (UV=1) over a Passgrant challenge (mandateDigest or actionDigest)
+ * and returns the normative Passgrant WebAuthnAssertionPayload.
+ */
+export async function assertPasskeyForPassgrant(
+  optionsJson: RequestOptionsJson,
+): Promise<WebAuthnAssertionPayload> {
+  if (!isWebAuthnAvailable()) {
+    throw new WebAuthnClientError("unsupported", t().errWebAuthnUnsupported);
+  }
+  let credential: PublicKeyCredential | null;
+  try {
+    credential = (await navigator.credentials.get({
+      publicKey: {
+        challenge: toArrayBuffer(optionsJson.challenge),
+        rpId: optionsJson.rpId,
+        allowCredentials: optionsJson.allowCredentials?.map((c) => ({
+          id: toArrayBuffer(c.id),
+          type: "public-key",
+          transports: c.transports as AuthenticatorTransport[] | undefined,
+        })),
+        userVerification: "required",
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw classifyError(error);
+  }
+  if (!credential) {
+    throw new WebAuthnClientError("cancelled", t().errWebAuthnAssertIncomplete);
+  }
+  const assertion = credential.response as AuthenticatorAssertionResponse;
+  const payload: WebAuthnAssertionPayload = {
+    credentialId: toBase64Url(new Uint8Array(credential.rawId)),
+    clientDataJSON: toBase64Url(new Uint8Array(assertion.clientDataJSON)),
+    authenticatorData: toBase64Url(new Uint8Array(assertion.authenticatorData)),
+    signature: toBase64Url(new Uint8Array(assertion.signature)),
+  };
+  if (assertion.userHandle) {
+    payload.userHandle = toBase64Url(new Uint8Array(assertion.userHandle));
+  }
+  return payload;
 }

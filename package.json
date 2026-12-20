@@ -9,7 +9,8 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "times": "./bin/times.mjs"
+    "times": "./bin/times.mjs",
+    "times-mcp": "./bin/times-mcp.mjs"
   },
   "workspaces": [
     "packages/*",
@@ -19,7 +20,7 @@
     "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
     "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
     "typecheck": "npm run typecheck:worker && npm run typecheck:web",
-    "test:unit": "vitest run --config vitest.config.ts",
+    "test:unit": "mkdir -p .wrangler/tmp && TMPDIR=\"$PWD/.wrangler/tmp\" vitest run --config vitest.config.ts",
     "test:worker": "mkdir -p .wrangler/tmp && TMPDIR=\"$PWD/.wrangler/tmp\" vitest run --config vitest.worker.config.ts",
     "test:e2e": "mkdir -p .wrangler/tmp && TMPDIR=\"$PWD/.wrangler/tmp\" playwright test",
     "build:web": "npm run build --workspace @times/web",

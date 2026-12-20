@@ -87,6 +87,7 @@ export async function runMaintenance(env: Env): Promise<{
   }
 
   // 3. Clean expired ephemeral records
+  const nowSec = Math.floor(now / 1000);
   await env.DB.batch([
     env.DB.prepare(`DELETE FROM challenges WHERE expires_at < ?1`).bind(now),
     env.DB.prepare(`DELETE FROM device_link_requests WHERE expires_at < ?1`).bind(now),
@@ -94,6 +95,16 @@ export async function runMaintenance(env: Env): Promise<{
     env.DB.prepare(`DELETE FROM accounts WHERE status = 'pending' AND created_at < ?1`).bind(
       now - PENDING_ACCOUNT_GRACE_MS,
     ),
+    env.DB.prepare(`DELETE FROM passgrant_delegation_requests WHERE expires_at < ?1`).bind(now),
+    env.DB.prepare(`DELETE FROM passgrant_jti_replay WHERE expires_at < ?1`).bind(nowSec),
+    env.DB.prepare(`DELETE FROM passgrant_approval_proofs WHERE expires_at < ?1`).bind(nowSec),
+    env.DB.prepare(
+      `UPDATE passgrant_approvals SET status = 'expired', approval_proof = NULL
+        WHERE status = 'pending' AND expires_at < ?1`,
+    ).bind(nowSec),
+    env.DB.prepare(
+      `DELETE FROM passgrant_approvals WHERE expires_at < ?1`,
+    ).bind(nowSec - 7 * 24 * 60 * 60),
   ]);
 
   return { retriedR2, orphansCleaned };

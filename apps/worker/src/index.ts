@@ -22,12 +22,17 @@ import { passkeyRoutes } from "./routes/passkeys.ts";
 import { deviceRoutes } from "./routes/devices.ts";
 import { itemRoutes } from "./routes/items.ts";
 import { accountRoutes } from "./routes/account.ts";
+import { agentRoutes } from "./routes/agent.ts";
+import { passgrantRoutes } from "./routes/passgrant.ts";
+import { handleMcpRequest, handleWellKnownMcp } from "./routes/mcp.ts";
 import { runMaintenance } from "./maintenance.ts";
 
 const app = new Hono<AppBindings>();
 
 function classifyResponseKind(pathname: string, contentType: string | null): "api" | "html" | "sw" | "asset" | "other" {
-  if (pathname.startsWith("/api/")) return "api";
+  if (pathname.startsWith("/api/") || pathname === "/mcp" || pathname === "/.well-known/mcp.json") {
+    return "api";
+  }
   if (pathname === "/sw.js") return "sw";
   if (/^\/assets\/[^/]+\.[A-Za-z0-9_-]{6,}\./.test(pathname)) return "asset";
   if (pathname === "/" || (contentType && contentType.includes("text/html"))) return "html";
@@ -102,6 +107,12 @@ app.route("/api/v1", passkeyRoutes);
 app.route("/api/v1", deviceRoutes);
 app.route("/api/v1", itemRoutes);
 app.route("/api/v1", accountRoutes);
+app.route("/api/v1/passgrant", passgrantRoutes);
+app.route("/api/agent", agentRoutes);
+
+// 4b. Remote read-only SEP-2640 MCP discovery & JSON-RPC endpoint
+app.get("/.well-known/mcp.json", (c) => handleWellKnownMcp(c.env));
+app.all("/mcp", (c) => handleMcpRequest(c.req.raw, c.env));
 
 // 5. Fallback for PWA Share Target if SW is not active yet — never read or store body!
 app.post("/share-target", (c) => {

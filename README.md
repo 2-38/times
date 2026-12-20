@@ -17,6 +17,11 @@ Built as a sister service to [`txt.2-38.com`](https://txt.2-38.com): zero title 
 - **Ultra-Minimal Bilingual UI (JA / EN) + PWA Share Target**:
   - Clean timeline + bottom composer (attach, input, send, more) with one-tap Copy and Delete, `Cmd/Ctrl+Enter` send, `Cmd+V` image paste, drag & drop, local in-memory search, and instant JA/EN language switching.
   - Installable PWA with Web Share Target (`share_target`) so mobile share sheets post directly into the encrypted composer (Service Worker caches only static shell assets—never `/api/*` or decrypted plaintext).
+- **Passgrant v0.1 AI Agent Delegation + Local Zero-Dependency MCP (`bin/times-mcp.mjs`)**:
+  - Agents generate local Ed25519 + ephemeral P-256 ECDH keypairs and request least-privilege scopes (`times:read`, `times:post`, with `times:delete` behind asynchronous Step-Up `HTTP 428`).
+  - Users sign a normative Passgrant Root Mandate with their passkey (`UV=1`) and wrap the VMK directly to the agent via `@passgrant/prf-vault` (ECDH P-256 + HKDF-SHA256 + AES-256-GCM).
+  - Supports offline monotonically attenuated Sub-Mandates, sender-constrained DPoP proofs (with D1 `jti` replay defense), asynchronous WYSIWYS Step-Up passkey approval (`Approval-Proof`), and 1-tap O(1) Root Kill Switch from **More -> Agent access**.
+  - Remote read-only SEP-2640 MCP (`POST /mcp`, `GET /.well-known/mcp.json`, `GET /SKILL.md`) distributes specs and skills without ever accepting plaintext or keys.
 - **Zero-Dependency CLI (`bin/times.mjs`, Node.js 22+/24+) + Fail-Closed GitHub Verification**:
   - Pairs with an unlocked browser via passkey step-up and ECDH P-256 + HKDF-SHA256 + AES-256-GCM VMK handoff (revocable anytime from the web UI).
   - Before every command, automatically fetches the official `build-manifest.json` from GitHub (`kandotrun/times`) and verifies every served static file (HTML, JS, CSS, SW, manifest, `/SKILL.md`) byte-for-byte. Any 1-byte mismatch, missing commit, or injected `<script>` halts immediately (Fail-Closed).
@@ -29,27 +34,40 @@ Built as a sister service to [`txt.2-38.com`](https://txt.2-38.com): zero title 
 3. Add another device via **More -> Passkeys & devices -> Add passkey** (or sign in using a synced passkey).
 4. On mobile, use **Add to Home Screen** to post directly from the OS Share Sheet.
 
+### Local stdio MCP for AI Agents (`bin/times-mcp.mjs`, Zero External Dependencies)
+
+```bash
+# Claude Code (remote read-only discovery/skill MCP + local zero-knowledge stdio MCP)
+claude mcp add --transport http --scope user times https://times.2-38.com/mcp
+claude mcp add --scope user times-local -- npx -y -p github:kandotrun/times times-mcp
+
+# Or from a local clone
+claude mcp add --scope user times-local -- node /path/to/times/bin/times-mcp.mjs
+```
+
 ### CLI (Zero External Dependencies, Node.js 22+/24+)
 
 ```bash
 # Verify live served assets against the independent GitHub Trust Anchor
 node bin/times.mjs verify --url https://times.2-38.com --json
 
-# Pair CLI device via browser passkey approval (ECDH VMK handoff)
-node bin/times.mjs link --url https://times.2-38.com --name "macbook"
+# Pair an agent/CLI via Passgrant v0.1 (Passkey UV=1 Root Mandate + ECDH VMK wrap)
+node bin/times.mjs pair --url https://times.2-38.com --name "macbook-agent"
 
 # Post text, pipe clipboard, or attach files (images have EXIF stripped automatically)
 node bin/times.mjs post "quick note or URL"
 pbpaste | node bin/times.mjs post
 node bin/times.mjs post "screenshot" --file shot.png
 
-# Output latest decrypted post straight to clipboard
+# Output latest decrypted post straight to clipboard, list, or search locally
 node bin/times.mjs latest | pbcopy
-
-# List, download decrypted attachment, or delete
 node bin/times.mjs list --limit 20
-node bin/times.mjs get <item-id> --out restored.png
+node bin/times.mjs search "keyword"
+
+# Download decrypted attachment, delete (Step-Up passkey approval), or offline attenuate
+node bin/times.mjs get <item-id> --out ./received
 node bin/times.mjs delete <item-id>
+node bin/times.mjs attenuate --scopes times:read --ttl 3600 --out ./reader.json
 ```
 
 ## Repository Structure
@@ -61,7 +79,8 @@ apps/
 packages/
   protocol/     # Binary Encode, HKDF/AES-GCM/ECDH crypto contract, EXIF stripper
 bin/
-  times.mjs     # Zero-dependency CLI (ECDH pairing + Fail-Closed GitHub build verification)
+  times.mjs     # Zero-dependency CLI (Passgrant v0.1 + legacy link + Fail-Closed GitHub verification)
+  times-mcp.mjs # Zero-dependency local stdio MCP server (local decrypt/encrypt/search/Step-Up)
 migrations/     # D1 schema (zero plaintext, filename, or raw IP columns)
 tests/
   protocol/     # Crypto, AAD tampering, EXIF stripping, and Fail-Closed manifest verification tests
