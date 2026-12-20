@@ -109,7 +109,7 @@ describe("HTTP security headers, CSP/Trusted Types, CORS, and host allowlist", (
     expect(htmlRes.headers.get("referrer-policy")).toBe("no-referrer");
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(htmlRes.headers.get("x-frame-options")).toBe("DENY");
-    expect(htmlRes.headers.get("cache-control")).toBe("no-store");
+    expect(htmlRes.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(htmlRes.headers.get("access-control-allow-origin")).toBeNull();
 
     const pp = htmlRes.headers.get("permissions-policy") ?? "";
@@ -121,7 +121,7 @@ describe("HTTP security headers, CSP/Trusted Types, CORS, and host allowlist", (
 
     const apiRes = await SELF.fetch(`${ORIGIN}/api/health`);
     expect(apiRes.status).toBe(200);
-    expect(apiRes.headers.get("cache-control")).toBe("no-store");
+    expect(apiRes.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(apiRes.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(apiRes.headers.get("access-control-allow-origin")).toBeNull();
   });

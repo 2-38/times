@@ -10,9 +10,9 @@
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types times-app
 
 /
-  Cache-Control: no-store
+  Cache-Control: no-store, no-transform
 /index.html
-  Cache-Control: no-store
+  Cache-Control: no-store, no-transform
 /sw.js
   Cache-Control: no-cache
   Service-Worker-Allowed: /

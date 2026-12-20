@@ -113,6 +113,9 @@
     <!-- Gate screen: unauthenticated / locked / PRF-unsupported fallback -->
     <section id="gate" class="gate">
       <div class="gate-card">
+        <div class="gate-top">
+          <button id="gate-lang-toggle" class="lang-toggle" type="button">English</button>
+        </div>
         <h1 class="gate-title" id="gate-title">メールアドレスなしで、自分だけの #times を。</h1>
         <p class="gate-body" id="gate-body">
           パスキーで暗号化された、あなた専用のタイムライン兼クリップボードです。
@@ -120,9 +123,9 @@
         </p>
         <div class="gate-actions" id="gate-actions"></div>
         <details class="gate-details" id="gate-details">
-          <summary>復旧キーで開く（PRF 非対応端末向け）</summary>
+          <summary id="gate-recovery-summary">復旧キーで開く（PRF 非対応端末向け）</summary>
           <label class="field">
-            <span>復旧キー (TMS1.…)</span>
+            <span id="gate-recovery-label">復旧キー (TMS1.…)</span>
             <textarea
               id="recovery-input"
               rows="3"
@@ -143,6 +146,7 @@
         <button id="menu-search" type="button">端末内で検索</button>
         <button id="menu-devices" type="button">パスキー・端末管理</button>
         <button id="menu-cli-link" type="button">CLI 端末を承認</button>
+        <button id="menu-lang" type="button">English</button>
         <button id="menu-logout" type="button">ログアウト</button>
         <button id="menu-delete-account" class="danger" type="button">アカウントを削除</button>
       </div>

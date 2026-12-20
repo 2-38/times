@@ -2,6 +2,7 @@
  * Main UI controller for times.2-38.com.
  *
  * Ultra-minimal #times + cross-device clipboard modeled on txt.2-38.com:
+ * - Bilingual JA / EN with one-tap toggle before and after sign-in.
  * - Passkey + PRF registration/login + explicit Recovery Key fallback.
  * - Zero-knowledge timeline with one-tap copy, image paste/drop/attach (with
  *   automatic EXIF stripping), local decrypted incremental search, passkey &
@@ -28,6 +29,7 @@ import {
   MAX_ITEM_TEXT_CHARS,
 } from "../../../../packages/protocol/src/limits.ts";
 import { api, ApiClientError } from "./api.ts";
+import { getLang, t, toggleLang } from "./i18n.ts";
 import { clearElement, formatBytes, formatTimestamp, renderLinkedText } from "./render.ts";
 import { trustedServiceWorkerUrl } from "./trusted-types.ts";
 import { VaultState, type DecryptedItem } from "./vault.ts";
@@ -41,10 +43,13 @@ import {
 // DOM elements
 const appEl = document.getElementById("app") as HTMLElement;
 const gateEl = document.getElementById("gate") as HTMLElement;
+const gateLangToggleBtn = document.getElementById("gate-lang-toggle") as HTMLButtonElement;
 const gateTitleEl = document.getElementById("gate-title") as HTMLElement;
 const gateBodyEl = document.getElementById("gate-body") as HTMLElement;
 const gateActionsEl = document.getElementById("gate-actions") as HTMLElement;
 const gateDetailsEl = document.getElementById("gate-details") as HTMLDetailsElement;
+const gateRecoverySummaryEl = document.getElementById("gate-recovery-summary") as HTMLElement;
+const gateRecoveryLabelEl = document.getElementById("gate-recovery-label") as HTMLElement;
 const gateFootnoteEl = document.getElementById("gate-footnote") as HTMLElement;
 const recoveryInputEl = document.getElementById("recovery-input") as HTMLTextAreaElement;
 const recoverySubmitEl = document.getElementById("recovery-submit") as HTMLButtonElement;
@@ -52,10 +57,12 @@ const recoverySubmitEl = document.getElementById("recovery-submit") as HTMLButto
 const searchBarEl = document.getElementById("search-bar") as HTMLElement;
 const searchInputEl = document.getElementById("search-input") as HTMLInputElement;
 const searchCloseEl = document.getElementById("search-close") as HTMLButtonElement;
+const timelineWrapEl = document.getElementById("timeline-wrap") as HTMLElement;
 const loadMoreBtn = document.getElementById("load-more") as HTMLButtonElement;
 const emptyStateEl = document.getElementById("empty-state") as HTMLElement;
 const timelineEl = document.getElementById("timeline") as HTMLOListElement;
 const dropOverlayEl = document.getElementById("drop-overlay") as HTMLElement;
+const dropOverlaySpan = dropOverlayEl.querySelector("span") as HTMLElement;
 
 const stagedFilesEl = document.getElementById("staged-files") as HTMLElement;
 const attachBtn = document.getElementById("attach-button") as HTMLButtonElement;
@@ -68,6 +75,7 @@ const moreMenuDialog = document.getElementById("more-menu") as HTMLDialogElement
 const menuSearchBtn = document.getElementById("menu-search") as HTMLButtonElement;
 const menuDevicesBtn = document.getElementById("menu-devices") as HTMLButtonElement;
 const menuCliLinkBtn = document.getElementById("menu-cli-link") as HTMLButtonElement;
+const menuLangBtn = document.getElementById("menu-lang") as HTMLButtonElement;
 const menuLogoutBtn = document.getElementById("menu-logout") as HTMLButtonElement;
 const menuDeleteAccountBtn = document.getElementById("menu-delete-account") as HTMLButtonElement;
 
@@ -79,7 +87,8 @@ const toastEl = document.getElementById("toast") as HTMLElement;
 
 // Application state (in-memory only)
 let vault: VaultState | null = null;
-let items: DecryptedItem[] = []; // oldest -> newest for chat-style timeline
+let currentGateMode: "welcome" | "locked" | "no-prf" = "welcome";
+let items: DecryptedItem[] = []; // oldest -> newest
 let hasMoreOlder = false;
 let stagedFiles: File[] = [];
 let searchQuery = "";
@@ -89,9 +98,53 @@ let pendingLinkCode: string | null = null;
 let pendingShareToken: string | null = null;
 let pollTimer: number | null = null;
 
-// Track object URLs created for decrypted image previews so they are revoked cleanly
 const objectUrls = new Map<string, string>();
 const decryptedBlobs = new Map<string, Blob>();
+
+function applyStaticLocale(): void {
+  const m = t();
+  document.documentElement.lang = getLang();
+
+  gateLangToggleBtn.textContent = m.switchLangLabel;
+  gateRecoverySummaryEl.textContent = m.gateRecoverySummary;
+  gateRecoveryLabelEl.textContent = m.gateRecoveryLabel;
+  recoverySubmitEl.textContent = m.gateRecoverySubmit;
+
+  searchInputEl.placeholder = m.searchPlaceholder;
+  searchInputEl.setAttribute("aria-label", m.searchAria);
+  searchCloseEl.textContent = m.close;
+  timelineWrapEl.setAttribute("aria-label", m.timelineAria);
+  loadMoreBtn.textContent = m.loadMore;
+  dropOverlaySpan.textContent = m.dropOverlay;
+
+  attachBtn.title = m.attach;
+  attachBtn.setAttribute("aria-label", m.attach);
+  composerInputEl.placeholder = m.composerPlaceholder;
+  composerInputEl.setAttribute("aria-label", m.composerAria);
+  sendBtn.title = m.sendTitle;
+  sendBtn.setAttribute("aria-label", m.sendAria);
+  moreBtn.title = m.more;
+  moreBtn.setAttribute("aria-label", m.more);
+
+  moreMenuDialog.setAttribute("aria-label", m.moreMenuAria);
+  menuSearchBtn.textContent = m.menuSearch;
+  menuDevicesBtn.textContent = m.menuDevices;
+  menuCliLinkBtn.textContent = m.menuCliLink;
+  menuLangBtn.textContent = m.switchLangLabel;
+  menuLogoutBtn.textContent = m.menuLogout;
+  menuDeleteAccountBtn.textContent = m.menuDeleteAccount;
+}
+
+function handleToggleLanguage(): void {
+  toggleLang();
+  applyStaticLocale();
+  if (vault) {
+    renderTimeline();
+    renderStagedFiles();
+  } else {
+    showGate(currentGateMode);
+  }
+}
 
 function showToast(message: string): void {
   toastEl.textContent = message;
@@ -171,6 +224,8 @@ function makeButton(
 }
 
 function showGate(mode: "welcome" | "locked" | "no-prf"): void {
+  currentGateMode = mode;
+  const m = t();
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
@@ -181,42 +236,33 @@ function showGate(mode: "welcome" | "locked" | "no-prf"): void {
   setGateFootnote("");
 
   if (mode === "no-prf") {
-    gateTitleEl.textContent = "この端末ではパスキーの暗号化機能 (PRF) が利用できません";
-    gateBodyEl.textContent =
-      "セキュリティのため平文はサーバーへ保存していません。下の「復旧キーで開く」に TMS1 復旧キーを入力して復号してください。";
+    gateTitleEl.textContent = m.gateNoPrfTitle;
+    gateBodyEl.textContent = m.gateNoPrfBody;
     gateDetailsEl.open = true;
     gateActionsEl.appendChild(
-      makeButton("別のパスキーでやり直す", () => handlePasskeyLogin(), "secondary"),
+      makeButton(m.gateRetryPasskey, () => handlePasskeyLogin(), "secondary"),
     );
     return;
   }
 
   if (mode === "locked") {
-    gateTitleEl.textContent = "パスキーでロック解除";
-    gateBodyEl.textContent =
-      "鍵はメモリ内のみに保持されます。パスキーで確認してタイムラインを復号します。";
+    gateTitleEl.textContent = m.gateLockedTitle;
+    gateBodyEl.textContent = m.gateLockedBody;
     gateDetailsEl.open = false;
-    gateActionsEl.appendChild(makeButton("パスキーで開く", () => handlePasskeyLogin(), "primary"));
-    gateActionsEl.appendChild(
-      makeButton("ログアウト", () => handleLogout(false), "secondary"),
-    );
+    gateActionsEl.appendChild(makeButton(m.gateUnlock, () => handlePasskeyLogin(), "primary"));
+    gateActionsEl.appendChild(makeButton(m.gateLogout, () => handleLogout(false), "secondary"));
     return;
   }
 
-  gateTitleEl.textContent = "メールアドレスなしで、自分だけの #times を。";
-  gateBodyEl.textContent =
-    "パスキーで暗号化された、あなた専用のタイムライン兼クリップボードです。本文も添付ファイルも端末で暗号化され、サーバーには暗号文だけが保存されます。";
+  gateTitleEl.textContent = m.gateWelcomeTitle;
+  gateBodyEl.textContent = m.gateWelcomeBody;
   gateDetailsEl.open = false;
 
   if (isWebAuthnAvailable()) {
-    gateActionsEl.appendChild(
-      makeButton("はじめる（パスキーを作成）", () => handleRegister(), "primary"),
-    );
-    gateActionsEl.appendChild(
-      makeButton("パスキーで開く", () => handlePasskeyLogin(), "secondary"),
-    );
+    gateActionsEl.appendChild(makeButton(m.gateRegister, () => handleRegister(), "primary"));
+    gateActionsEl.appendChild(makeButton(m.gateLogin, () => handlePasskeyLogin(), "secondary"));
   } else {
-    setGateFootnote("このブラウザでは WebAuthn パスキーが利用できません。", true);
+    setGateFootnote(m.gateWebAuthnUnavailable, true);
   }
 }
 
@@ -225,13 +271,12 @@ function showGate(mode: "welcome" | "locked" | "no-prf"): void {
 /* ------------------------------------------------------------------ */
 
 async function handleRegister(): Promise<void> {
-  setGateFootnote("パスキーを作成しています…");
+  setGateFootnote(t().statusCreatingPasskey);
   try {
     const { accountId, options } = await api.registerOptions();
     const created = await createPasskeyWithPrf(options);
     const verified = await api.registerVerify(created.dto, navigator.platform || "Web");
 
-    // Generate 256-bit VMK and 256-bit Recovery Seed purely client-side
     const vmk = randomBytes(KEY_BYTES);
     const recoverySeed = randomBytes(KEY_BYTES);
     const recoveryKeyText = await formatRecoveryKey(accountId, recoverySeed);
@@ -276,12 +321,9 @@ async function handleRegister(): Promise<void> {
     recoverySeed.fill(0);
     await enterUnlockedApp(activeVault);
 
-    // Show the Recovery Key once so the user can save it in a password manager
     showRecoveryKeyModal(
       recoveryKeyText,
-      created.prfOutput
-        ? "この復旧キーは端末をすべて失くしたときや、PRF 非対応端末から開くときに使います。二度と表示されないため安全な場所へ控えてください。"
-        : "この端末は WebAuthn PRF 非対応のため、次回以降はこの復旧キーで復号します。必ず安全な場所へ控えてください。",
+      created.prfOutput ? t().recoveryModalDescPrf : t().recoveryModalDescNoPrf,
     );
   } catch (error) {
     setGateFootnote(friendlyError(error), true);
@@ -289,7 +331,7 @@ async function handleRegister(): Promise<void> {
 }
 
 async function handlePasskeyLogin(): Promise<void> {
-  setGateFootnote("パスキーを確認しています…");
+  setGateFootnote(t().statusCheckingPasskey);
   try {
     const { options } = await api.loginOptions();
     const asserted = await assertPasskeyWithPrf(options);
@@ -322,10 +364,10 @@ async function handlePasskeyLogin(): Promise<void> {
 async function handleRecoveryLogin(): Promise<void> {
   const raw = recoveryInputEl.value.trim();
   if (!raw) {
-    setGateFootnote("復旧キーを入力してください。", true);
+    setGateFootnote(t().errEnterRecovery, true);
     return;
   }
-  setGateFootnote("復旧キーを検証しています…");
+  setGateFootnote(t().statusCheckingRecovery);
   try {
     const { accountId, seed } = await parseRecoveryKey(raw);
     const authToken = await deriveRecoveryAuth(seed, location.origin, accountId);
@@ -356,8 +398,9 @@ async function ensureStepUp(): Promise<void> {
 }
 
 function showRecoveryKeyModal(recoveryKeyText: string, description: string): void {
+  const m = t();
   openDialog(
-    "復旧キーを控えてください",
+    m.recoveryModalTitle,
     (body) => {
       const p = document.createElement("p");
       p.textContent = description;
@@ -367,15 +410,15 @@ function showRecoveryKeyModal(recoveryKeyText: string, description: string): voi
     },
     [
       {
-        label: "コピー",
+        label: m.copy,
         variant: "primary",
         onClick: async () => {
           await copyText(recoveryKeyText);
-          showToast("復旧キーをコピーしました");
+          showToast(t().recoveryCopiedToast);
         },
       },
       {
-        label: "閉じる",
+        label: m.close,
         variant: "secondary",
         onClick: () => closeDialog(),
       },
@@ -397,21 +440,18 @@ async function enterUnlockedApp(activeVault: VaultState): Promise<void> {
 
   await refreshTimeline({ scrollToBottom: true });
 
-  // Consume pending PWA Share Target payload if present
   if (pendingShareToken) {
     const token = pendingShareToken;
     pendingShareToken = null;
     await consumePendingShare(token);
   }
 
-  // Open CLI approval dialog automatically if arrived via /?link=CODE
   if (pendingLinkCode) {
     const code = pendingLinkCode;
     pendingLinkCode = null;
     openCliLinkDialog(code);
   }
 
-  // Quiet background refresh every 15s while visible so posts from CLI/other devices appear
   if (pollTimer !== null) window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
     if (!document.hidden && vault) {
@@ -429,7 +469,7 @@ async function refreshTimeline(options: { scrollToBottom: boolean; before?: numb
       try {
         decrypted.push(await vault.decryptItem(dto));
       } catch {
-        // Skip items that cannot be decrypted with current key
+        // Skip undecryptable items
       }
     }
 
@@ -439,11 +479,10 @@ async function refreshTimeline(options: { scrollToBottom: boolean; before?: numb
       items = [...older, ...items];
       hasMoreOlder = res.items.length === 50;
     } else {
-      const incoming = decrypted.reverse(); // oldest -> newest
+      const incoming = decrypted.reverse();
       const map = new Map<string, DecryptedItem>();
       for (const item of items) map.set(item.id, item);
       for (const item of incoming) map.set(item.id, item);
-      // Remove items deleted on another device if within fetched window
       if (incoming.length > 0 || res.items.length === 0) {
         const latestIds = new Set(incoming.map((i) => i.id));
         const oldestFetchedTime = incoming[0]?.createdAt ?? 0;
@@ -473,6 +512,7 @@ async function refreshTimeline(options: { scrollToBottom: boolean; before?: numb
 }
 
 function renderTimeline(): void {
+  const m = t();
   clearElement(timelineEl);
   loadMoreBtn.hidden = !hasMoreOlder || searchQuery.length > 0;
 
@@ -486,9 +526,7 @@ function renderTimeline(): void {
     : items;
 
   emptyStateEl.hidden = visible.length > 0;
-  emptyStateEl.textContent = q
-    ? "一致する投稿はありません。"
-    : "まだ投稿はありません。下の欄から書くか、画像を貼り付けてください。";
+  emptyStateEl.textContent = q ? m.emptySearch : m.emptyTimeline;
 
   for (const item of visible) {
     timelineEl.appendChild(buildItemElement(item));
@@ -496,6 +534,7 @@ function renderTimeline(): void {
 }
 
 function buildItemElement(item: DecryptedItem): HTMLLIElement {
+  const m = t();
   const li = document.createElement("li");
   li.className = "item";
   li.dataset.itemId = item.id;
@@ -514,7 +553,7 @@ function buildItemElement(item: DecryptedItem): HTMLLIElement {
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "item-action copy";
-  copyBtn.textContent = "コピー";
+  copyBtn.textContent = m.copy;
   copyBtn.addEventListener("click", () => {
     void copyItem(item);
   });
@@ -522,7 +561,7 @@ function buildItemElement(item: DecryptedItem): HTMLLIElement {
   const delBtn = document.createElement("button");
   delBtn.type = "button";
   delBtn.className = "item-action delete";
-  delBtn.textContent = "削除";
+  delBtn.textContent = m.delete;
   delBtn.addEventListener("click", () => {
     void handleDeleteItem(item.id);
   });
@@ -628,7 +667,7 @@ async function downloadDecryptedAttachment(
 ): Promise<void> {
   const blob = await loadAttachmentBlob(item, att);
   if (!blob) {
-    showToast("添付ファイルの復号に失敗しました");
+    showToast(t().decryptAttachmentFailed);
     return;
   }
   const url = URL.createObjectURL(blob);
@@ -659,16 +698,16 @@ async function copyItem(item: DecryptedItem): Promise<void> {
   try {
     if (item.text.length > 0) {
       await copyText(item.text);
-      showToast("コピーしました");
+      showToast(t().copiedToast);
       return;
     }
     const first = item.attachments[0];
     if (first) {
       await copyText(first.name);
-      showToast("ファイル名をコピーしました");
+      showToast(t().copiedFilenameToast);
     }
   } catch {
-    showToast("コピーできませんでした");
+    showToast(t().copyFailedToast);
   }
 }
 
@@ -688,7 +727,7 @@ async function handleDeleteItem(id: string): Promise<void> {
     }
     items = items.filter((i) => i.id !== id);
     renderTimeline();
-    showToast("削除しました");
+    showToast(t().deletedToast);
   } catch (error) {
     showToast(friendlyError(error));
   }
@@ -704,6 +743,7 @@ function syncComposerRows(): void {
 }
 
 function renderStagedFiles(): void {
+  const m = t();
   clearElement(stagedFilesEl);
   stagedFilesEl.hidden = stagedFiles.length === 0;
   for (let i = 0; i < stagedFiles.length; i++) {
@@ -718,7 +758,7 @@ function renderStagedFiles(): void {
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "staged-chip-remove";
-    rm.setAttribute("aria-label", `${file.name} を取り消す`);
+    rm.setAttribute("aria-label", m.removeStagedAria(file.name));
     rm.textContent = "×";
     rm.addEventListener("click", () => {
       stagedFiles.splice(i, 1);
@@ -731,14 +771,15 @@ function renderStagedFiles(): void {
 }
 
 function addFilesToStage(incoming: FileList | File[]): void {
+  const m = t();
   for (const file of Array.from(incoming)) {
     if (stagedFiles.length >= MAX_ATTACHMENTS_PER_ITEM) {
-      showToast(`添付は1投稿あたり最大 ${MAX_ATTACHMENTS_PER_ITEM} 件までです`);
+      showToast(m.maxAttachmentsToast(MAX_ATTACHMENTS_PER_ITEM));
       break;
     }
     if (file.size === 0) continue;
     if (file.size > MAX_ATTACHMENT_PLAIN_BYTES) {
-      showToast(`${file.name} は上限 (${formatBytes(MAX_ATTACHMENT_PLAIN_BYTES)}) を超えています`);
+      showToast(m.fileTooLargeToast(file.name, formatBytes(MAX_ATTACHMENT_PLAIN_BYTES)));
       continue;
     }
     stagedFiles.push(file);
@@ -751,7 +792,7 @@ async function handleSend(): Promise<void> {
   const text = composerInputEl.value.trimEnd();
   if (text.length === 0 && stagedFiles.length === 0) return;
   if (text.length > MAX_ITEM_TEXT_CHARS) {
-    showToast(`本文は最大 ${MAX_ITEM_TEXT_CHARS} 文字までです`);
+    showToast(t().maxCharsToast(MAX_ITEM_TEXT_CHARS));
     return;
   }
 
@@ -761,7 +802,6 @@ async function handleSend(): Promise<void> {
     const filesToSend = stagedFiles.slice();
     const prepared = await vault.encryptNewItem(text, filesToSend);
 
-    // Upload encrypted attachments to private R2 first
     for (const att of prepared.encryptedAttachments) {
       await api.uploadAttachment(att.attachmentId, prepared.itemId, att.ciphertext);
     }
@@ -823,7 +863,7 @@ async function consumePendingShare(token: string): Promise<void> {
       shared.files.map((f) => new File([f.buffer], f.name, { type: f.type })),
     );
   }
-  showToast("共有内容を入力欄に読み込みました");
+  showToast(t().sharedLoadedToast);
 }
 
 /* ------------------------------------------------------------------ */
@@ -843,16 +883,16 @@ function toggleSearch(open: boolean): void {
 
 async function openDevicesDialog(): Promise<void> {
   if (!vault) return;
+  const m = t();
   try {
     const [pkRes, devRes] = await Promise.all([api.listPasskeys(), api.listDevices()]);
     openDialog(
-      "パスキー・端末管理",
+      m.devicesDialogTitle,
       (body) => {
-        // Passkeys list
         const pkSec = document.createElement("div");
         pkSec.className = "list-section";
         const pkHeading = document.createElement("h3");
-        pkHeading.textContent = "登録済みパスキー";
+        pkHeading.textContent = m.passkeysHeading;
         pkSec.appendChild(pkHeading);
 
         for (const pk of pkRes.passkeys) {
@@ -864,7 +904,7 @@ async function openDevicesDialog(): Promise<void> {
           title.textContent = pk.label || "Passkey";
           const sub = document.createElement("div");
           sub.className = "muted";
-          sub.textContent = `${pk.hasPrfEnvelope ? "PRF対応" : "PRFなし"} ・ ${formatTimestamp(pk.createdAt)}`;
+          sub.textContent = `${pk.hasPrfEnvelope ? m.prfSupported : m.prfUnsupported} · ${formatTimestamp(pk.createdAt)}`;
           info.append(title, sub);
           row.appendChild(info);
 
@@ -872,12 +912,12 @@ async function openDevicesDialog(): Promise<void> {
             const revokeBtn = document.createElement("button");
             revokeBtn.type = "button";
             revokeBtn.className = "item-action delete";
-            revokeBtn.textContent = "解除";
+            revokeBtn.textContent = m.revoke;
             revokeBtn.addEventListener("click", async () => {
               try {
                 await ensureStepUp();
                 await api.deletePasskey(pk.credentialId);
-                showToast("パスキーを解除しました");
+                showToast(t().passkeyRevokedToast);
                 await openDevicesDialog();
               } catch (error) {
                 showToast(friendlyError(error));
@@ -889,17 +929,16 @@ async function openDevicesDialog(): Promise<void> {
         }
         body.appendChild(pkSec);
 
-        // CLI devices list
         const devSec = document.createElement("div");
         devSec.className = "list-section";
         const devHeading = document.createElement("h3");
-        devHeading.textContent = "連携済み CLI 端末";
+        devHeading.textContent = m.cliDevicesHeading;
         devSec.appendChild(devHeading);
 
         if (devRes.devices.length === 0) {
           const none = document.createElement("p");
           none.className = "muted";
-          none.textContent = "連携済みの CLI 端末はありません。";
+          none.textContent = m.noCliDevices;
           devSec.appendChild(none);
         } else {
           for (const dev of devRes.devices) {
@@ -911,17 +950,17 @@ async function openDevicesDialog(): Promise<void> {
             title.textContent = dev.name;
             const sub = document.createElement("div");
             sub.className = "muted";
-            sub.textContent = `指紋 ${dev.fingerprint} ・ ${formatTimestamp(dev.createdAt)}`;
+            sub.textContent = `${m.fingerprintLabel(dev.fingerprint)} · ${formatTimestamp(dev.createdAt)}`;
             info.append(title, sub);
 
             const revokeBtn = document.createElement("button");
             revokeBtn.type = "button";
             revokeBtn.className = "item-action delete";
-            revokeBtn.textContent = "失効";
+            revokeBtn.textContent = m.revoke;
             revokeBtn.addEventListener("click", async () => {
               try {
                 await api.deleteDevice(dev.id);
-                showToast("CLI 端末を失効しました");
+                showToast(t().cliRevokedToast);
                 await openDevicesDialog();
               } catch (error) {
                 showToast(friendlyError(error));
@@ -936,17 +975,17 @@ async function openDevicesDialog(): Promise<void> {
       },
       [
         {
-          label: "パスキーを追加",
+          label: m.addPasskey,
           variant: "primary",
           onClick: () => handleAddPasskey(),
         },
         {
-          label: "復旧キー再発行",
+          label: m.rotateRecovery,
           variant: "secondary",
           onClick: () => handleRotateRecovery(),
         },
         {
-          label: "閉じる",
+          label: m.close,
           variant: "secondary",
           onClick: () => closeDialog(),
         },
@@ -991,7 +1030,7 @@ async function handleAddPasskey(): Promise<void> {
       label: navigator.platform || "Passkey",
       passkeyEnvelope,
     });
-    showToast("パスキーを追加しました");
+    showToast(t().passkeyAddedToast);
     await openDevicesDialog();
   } catch (error) {
     showToast(friendlyError(error));
@@ -1021,10 +1060,7 @@ async function handleRotateRecovery(): Promise<void> {
         wrappedVmk: toBase64Url(wrapped.wrappedVmk),
       });
       const formatted = await formatRecoveryKey(vault.accountId, seed);
-      showRecoveryKeyModal(
-        formatted,
-        "新しい復旧キーを発行しました。以前の復旧キーは無効になります。",
-      );
+      showRecoveryKeyModal(formatted, t().recoveryRotatedDesc);
     } finally {
       vmk.fill(0);
       seed.fill(0);
@@ -1036,6 +1072,7 @@ async function handleRotateRecovery(): Promise<void> {
 
 function openCliLinkDialog(initialCode = ""): void {
   if (!vault) return;
+  const m = t();
   let codeInput: HTMLInputElement;
   let statusEl: HTMLElement;
   let inspected: {
@@ -1048,16 +1085,15 @@ function openCliLinkDialog(initialCode = ""): void {
   } | null = null;
 
   openDialog(
-    "CLI 端末を承認",
+    m.cliLinkDialogTitle,
     (body) => {
       const p = document.createElement("p");
-      p.textContent =
-        "端末側で `times link` を実行して表示されたコードを入力してください。鍵は ECDH 暗号化で端末へ直接受け渡されます。";
+      p.textContent = m.cliLinkDialogBody;
 
       const label = document.createElement("label");
       label.className = "field";
       const span = document.createElement("span");
-      span.textContent = "連携コード (例: ABCD-EFGH)";
+      span.textContent = m.cliLinkCodeLabel;
       codeInput = document.createElement("input");
       codeInput.type = "text";
       codeInput.id = "cli-link-code-input";
@@ -1075,23 +1111,22 @@ function openCliLinkDialog(initialCode = ""): void {
     },
     [
       {
-        label: "確認して承認",
+        label: m.cliLinkApproveBtn,
         variant: "primary",
         onClick: async () => {
           if (!vault) return;
           const code = codeInput.value.trim();
           if (!code) {
-            statusEl.textContent = "コードを入力してください。";
+            statusEl.textContent = t().cliLinkEnterCode;
             return;
           }
           try {
             if (!inspected || inspected.userCode !== code) {
-              statusEl.textContent = "端末情報を確認しています…";
+              statusEl.textContent = t().cliLinkInspecting;
               const info = await api.inspectCliLink(code);
               inspected = { ...info, userCode: code };
-              statusEl.textContent = `端末名: ${info.deviceName} / 指紋: ${info.fingerprint} — パスキーで承認します…`;
+              statusEl.textContent = t().cliLinkInspected(info.deviceName, info.fingerprint);
             }
-            // Require explicit passkey step-up before releasing wrapped VMK
             await ensureStepUp();
 
             const vmk = vault.getVmkCopy();
@@ -1118,14 +1153,14 @@ function openCliLinkDialog(initialCode = ""): void {
             }
 
             closeDialog();
-            showToast(`${inspected.deviceName} を承認しました`);
+            showToast(t().cliLinkApprovedToast(inspected.deviceName));
           } catch (error) {
             statusEl.textContent = friendlyError(error);
           }
         },
       },
       {
-        label: "キャンセル",
+        label: m.cliLinkCancelBtn,
         variant: "secondary",
         onClick: () => closeDialog(),
       },
@@ -1148,17 +1183,17 @@ async function handleLogout(callApi = true): Promise<void> {
 }
 
 function openDeleteAccountDialog(): void {
+  const m = t();
   openDialog(
-    "アカウントを削除",
+    m.deleteAccountTitle,
     (body) => {
       const p = document.createElement("p");
-      p.textContent =
-        "すべての暗号化済み投稿・添付ファイル・パスキー・CLI 端末連携をサーバーから即時物理削除します。この操作は元に戻せません。";
+      p.textContent = m.deleteAccountBody;
       body.appendChild(p);
     },
     [
       {
-        label: "パスキー確認して削除",
+        label: m.deleteAccountConfirm,
         variant: "danger",
         onClick: async () => {
           try {
@@ -1166,14 +1201,14 @@ function openDeleteAccountDialog(): void {
             await api.deleteAccount();
             closeDialog();
             await handleLogout(false);
-            showToast("アカウントを削除しました");
+            showToast(t().accountDeletedToast);
           } catch (error) {
             showToast(friendlyError(error));
           }
         },
       },
       {
-        label: "キャンセル",
+        label: m.cliLinkCancelBtn,
         variant: "secondary",
         onClick: () => closeDialog(),
       },
@@ -1182,19 +1217,22 @@ function openDeleteAccountDialog(): void {
 }
 
 function friendlyError(error: unknown): string {
+  const m = t();
   if (error instanceof WebAuthnClientError) return error.message;
   if (error instanceof ApiClientError) {
-    if (error.code === "QUOTA_EXCEEDED") return "保存容量または件数の上限に達しています。";
-    if (error.code === "RATE_LIMITED") return "しばらく時間をおいてから再試行してください。";
-    if (error.code === "NOT_FOUND") return "対象が見つかりませんでした。";
+    if (error.code === "QUOTA_EXCEEDED") return m.errQuota;
+    if (error.code === "RATE_LIMITED") return m.errRateLimited;
+    if (error.code === "NOT_FOUND") return m.errNotFound;
     return error.message;
   }
-  return (error as Error)?.message ?? "処理に失敗しました。";
+  return (error as Error)?.message ?? m.errGeneric;
 }
 
 /* ------------------------------------------------------------------ */
 /* Event Wiring & Bootstrap                                            */
 /* ------------------------------------------------------------------ */
+
+gateLangToggleBtn.addEventListener("click", () => handleToggleLanguage());
 
 composerInputEl.addEventListener("input", () => syncComposerRows());
 
@@ -1205,7 +1243,6 @@ composerInputEl.addEventListener("keydown", (event) => {
   }
 });
 
-// Paste image directly from clipboard (Cmd+V / Ctrl+V)
 document.addEventListener("paste", (event) => {
   if (!vault) return;
   const dt = event.clipboardData;
@@ -1220,11 +1257,10 @@ document.addEventListener("paste", (event) => {
   if (pastedFiles.length > 0) {
     event.preventDefault();
     addFilesToStage(pastedFiles);
-    showToast(`${pastedFiles.length} 件のファイルを添付欄に追加しました`);
+    showToast(t().pastedFilesToast(pastedFiles.length));
   }
 });
 
-// Drag & drop anywhere on the unlocked viewport
 let dragDepth = 0;
 document.addEventListener("dragenter", (event) => {
   if (!vault) return;
@@ -1291,6 +1327,10 @@ menuCliLinkBtn.addEventListener("click", () => {
   moreMenuDialog.close();
   openCliLinkDialog();
 });
+menuLangBtn.addEventListener("click", () => {
+  moreMenuDialog.close();
+  handleToggleLanguage();
+});
 menuLogoutBtn.addEventListener("click", () => {
   moreMenuDialog.close();
   void handleLogout(true);
@@ -1308,7 +1348,6 @@ searchCloseEl.addEventListener("click", () => toggleSearch(false));
 
 recoverySubmitEl.addEventListener("click", () => void handleRecoveryLogin());
 
-// Keyboard shortcut: Cmd/Ctrl+K opens local decrypted search
 document.addEventListener("keydown", (event) => {
   if (!vault) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -1322,7 +1361,8 @@ window.addEventListener("pagehide", () => {
 });
 
 async function bootstrap(): Promise<void> {
-  // Parse query params (?link=CODE or ?share=TOKEN) and strip them from URL immediately
+  applyStaticLocale();
+
   const params = new URLSearchParams(location.search);
   if (params.has("link")) {
     pendingLinkCode = params.get("link");
@@ -1337,12 +1377,10 @@ async function bootstrap(): Promise<void> {
     history.replaceState(null, "", clean ? `/?${clean}` : "/");
   }
 
-  // Register Service Worker using Trusted Types ScriptURL
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register(trustedServiceWorkerUrl()).catch(() => {});
   }
 
-  // Check if a web session already exists; VMK is in-memory only so user unlocks via passkey
   try {
     const session = await api.getSession();
     if (session.authenticated && session.scope === "active") {

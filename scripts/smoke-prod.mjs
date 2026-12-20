@@ -34,16 +34,32 @@ async function checkHeaders(pathName, kind) {
     assert.ok(csp.includes("frame-ancestors 'none'"));
     assert.ok(!csp.includes("unsafe-inline"));
     assert.ok(!csp.includes("unsafe-eval"));
-    assert.equal(h.get("cache-control"), "no-store");
+    assert.equal(h.get("cache-control"), "no-store, no-transform");
   } else if (kind === "api") {
     assert.ok(csp.includes("default-src 'none'"));
-    assert.equal(h.get("cache-control"), "no-store");
+    assert.equal(h.get("cache-control"), "no-store, no-transform");
   }
   return res;
 }
 
 const htmlRes = await checkHeaders("/", "html");
-await htmlRes.text();
+const htmlBody = await htmlRes.text();
+assert.ok(!htmlBody.includes("cloudflareinsights"), "unexpected third-party beacon script in HTML");
+
+// Also verify browser-UA fetch receives no injected beacon script
+const browserRes = await fetch(`${origin}/`, {
+  redirect: "error",
+  headers: {
+    "user-agent":
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    accept: "text/html,application/xhtml+xml",
+  },
+});
+const browserHtml = await browserRes.text();
+assert.ok(
+  !browserHtml.includes("cloudflareinsights"),
+  "Cloudflare beacon injected on browser UA request",
+);
 
 const healthRes = await checkHeaders("/api/health", "api");
 const health = await healthRes.json();

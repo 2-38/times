@@ -39,6 +39,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
   }) => {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
+      locale: "ja-JP",
       permissions: ["clipboard-read", "clipboard-write"],
     });
     const page = await context.newPage();
@@ -61,8 +62,19 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await installVirtualAuthenticator(page, { hasPrf: true });
     await page.goto(BASE_URL);
 
-    // 1. Register with passkey PRF
+    // 0. Bilingual JA/EN toggle works before login with 0px overflow
     await expect(page.locator("#gate")).toBeVisible();
+    await expect(page.locator("#gate-title")).toContainText("メールアドレスなしで");
+    await page.locator("#gate-lang-toggle").click();
+    await expect(page.locator("#gate-title")).toContainText("Your zero-knowledge #times");
+    const enGateOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(enGateOverflow).toBeLessThanOrEqual(0);
+    await page.locator("#gate-lang-toggle").click();
+    await expect(page.locator("#gate-title")).toContainText("メールアドレスなしで");
+
+    // 1. Register with passkey PRF
     await page.getByRole("button", { name: "はじめる（パスキーを作成）" }).click();
 
     // Recovery key modal appears once
@@ -263,11 +275,12 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await context.close();
   });
 
-  test("mobile 375px: zero horizontal overflow, zero console errors, zero CSP violations", async ({
+  test("mobile 375px: JA and EN zero horizontal overflow, zero console errors, zero CSP violations", async ({
     browser,
   }) => {
     const context = await browser.newContext({
       viewport: { width: 375, height: 812 },
+      locale: "ja-JP",
     });
     const page = await context.newPage();
 
@@ -288,26 +301,47 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await installVirtualAuthenticator(page, { hasPrf: true });
     await page.goto(BASE_URL);
 
-    const gateOverflow = await page.evaluate(
+    // Check JA gate overflow on 375px
+    const gateOverflowJa = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
-    expect(gateOverflow).toBeLessThanOrEqual(0);
+    expect(gateOverflowJa).toBeLessThanOrEqual(0);
 
-    await page.getByRole("button", { name: "はじめる（パスキーを作成）" }).click();
+    // Switch to EN on 375px gate and verify overflow + labels
+    await page.locator("#gate-lang-toggle").click();
+    await expect(page.locator("#gate-title")).toContainText("Your zero-knowledge #times");
+    const gateOverflowEn = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(gateOverflowEn).toBeLessThanOrEqual(0);
+
+    // Register in EN on mobile 375px
+    await page.getByRole("button", { name: "Get started (Create passkey)" }).click();
     await expect(page.locator("#dialog")).toBeVisible();
-    await page.locator("#dialog").getByRole("button", { name: "閉じる" }).click();
+    await page.locator("#dialog").getByRole("button", { name: "Close" }).click();
 
-    // Post an ultra-long unbroken URL to verify wrapping on 375px iPhone width
+    // Post an ultra-long unbroken URL to verify wrapping on 375px iPhone width in EN
     await page
       .locator("#composer-input")
       .fill("https://example.com/" + "a".repeat(120) + "?token=" + "b".repeat(80));
     await page.locator("#send-button").click();
     await expect(page.locator(".item")).toHaveCount(1);
+    await expect(page.locator(".item").first()).toContainText("Copy");
 
-    const appOverflow = await page.evaluate(
+    const appOverflowEn = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
-    expect(appOverflow).toBeLessThanOrEqual(0);
+    expect(appOverflowEn).toBeLessThanOrEqual(0);
+
+    // Switch back to JA inside unlocked app via More menu and verify 375px JA overflow
+    await page.locator("#more-button").click();
+    await page.locator("#menu-lang").click();
+    await expect(page.locator(".item").first()).toContainText("コピー");
+
+    const appOverflowJa = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(appOverflowJa).toBeLessThanOrEqual(0);
 
     const pageCsp = await page.evaluate(
       () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],

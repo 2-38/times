@@ -63,10 +63,10 @@ export function applySecurityHeaders(
 
   if (kind === "api") {
     headers.set("content-security-policy", API_CSP);
-    headers.set("cache-control", "no-store");
+    headers.set("cache-control", "no-store, no-transform");
   } else if (kind === "html") {
     headers.set("content-security-policy", HTML_CSP);
-    headers.set("cache-control", "no-store");
+    headers.set("cache-control", "no-store, no-transform");
   } else if (kind === "sw") {
     headers.set("content-security-policy", HTML_CSP);
     headers.set("cache-control", "no-cache");
@@ -76,7 +76,7 @@ export function applySecurityHeaders(
     headers.set("cache-control", "public, max-age=31536000, immutable");
   } else {
     headers.set("content-security-policy", HTML_CSP);
-    headers.set("cache-control", "no-store");
+    headers.set("cache-control", "no-store, no-transform");
   }
 }
 

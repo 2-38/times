@@ -9,6 +9,7 @@
 
 import { fromBase64Url, toBase64Url } from "../../../../packages/protocol/src/base64url.ts";
 import { PRF_INPUT_V1 } from "../../../../packages/protocol/src/crypto.ts";
+import { t } from "./i18n.ts";
 
 export interface CreationOptionsJson {
   challenge: string;
@@ -57,15 +58,15 @@ function classifyError(error: unknown): WebAuthnClientError {
   if (error instanceof WebAuthnClientError) return error;
   if (error instanceof DOMException) {
     if (error.name === "NotAllowedError") {
-      return new WebAuthnClientError("cancelled", "パスキーの操作が取り消されました。");
+      return new WebAuthnClientError("cancelled", t().errWebAuthnCancelled);
     }
     if (error.name === "NotSupportedError") {
-      return new WebAuthnClientError("unsupported", "この環境ではパスキーを利用できません。");
+      return new WebAuthnClientError("unsupported", t().errWebAuthnUnsupported);
     }
   }
   return new WebAuthnClientError(
     "failed",
-    (error as Error)?.message ?? "パスキーの操作に失敗しました。",
+    (error as Error)?.message ?? t().errWebAuthnFailed,
   );
 }
 
@@ -125,7 +126,7 @@ export async function createPasskeyWithPrf(
   optionsJson: CreationOptionsJson,
 ): Promise<PasskeyCreateResult> {
   if (!isWebAuthnAvailable()) {
-    throw new WebAuthnClientError("unsupported", "この環境ではパスキーを利用できません。");
+    throw new WebAuthnClientError("unsupported", t().errWebAuthnUnsupported);
   }
   let credential: PublicKeyCredential | null;
   try {
@@ -158,7 +159,7 @@ export async function createPasskeyWithPrf(
     throw classifyError(error);
   }
   if (!credential) {
-    throw new WebAuthnClientError("cancelled", "パスキーの作成が完了しませんでした。");
+    throw new WebAuthnClientError("cancelled", t().errWebAuthnCreateIncomplete);
   }
 
   let prfOutput = readPrfOutput(credential);
@@ -190,7 +191,7 @@ export async function assertPasskeyWithPrf(
   optionsJson: RequestOptionsJson,
 ): Promise<PasskeyAssertResult> {
   if (!isWebAuthnAvailable()) {
-    throw new WebAuthnClientError("unsupported", "この環境ではパスキーを利用できません。");
+    throw new WebAuthnClientError("unsupported", t().errWebAuthnUnsupported);
   }
   let credential: PublicKeyCredential | null;
   try {
@@ -213,7 +214,7 @@ export async function assertPasskeyWithPrf(
     throw classifyError(error);
   }
   if (!credential) {
-    throw new WebAuthnClientError("cancelled", "パスキーの確認が完了しませんでした。");
+    throw new WebAuthnClientError("cancelled", t().errWebAuthnAssertIncomplete);
   }
   return {
     credentialIdRaw: new Uint8Array(credential.rawId),
