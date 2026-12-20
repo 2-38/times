@@ -348,6 +348,80 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await expect(page.locator("#dialog")).toBeVisible();
     await page.locator("#dialog").getByRole("button", { name: "Close" }).click();
 
+    const assertComposerPlaceholderFits = async (expectedPlaceholder: string) => {
+      const metrics = await page.evaluate(() => {
+        const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+        const sendBtn = document.getElementById("send-button") as HTMLButtonElement;
+        const style = getComputedStyle(input);
+        const placeholderStyle = getComputedStyle(input, "::placeholder");
+        const rect = input.getBoundingClientRect();
+        const sendRect = sendBtn.getBoundingClientRect();
+        const padLeft = parseFloat(style.paddingLeft);
+        const padRight = parseFloat(style.paddingRight);
+        const padTop = parseFloat(style.paddingTop);
+        const padBottom = parseFloat(style.paddingBottom);
+        const borderTop = parseFloat(style.borderTopWidth);
+        const borderBottom = parseFloat(style.borderBottomWidth);
+        const fontSize = parseFloat(style.fontSize);
+        const lineHeight = parseFloat(style.lineHeight);
+        const innerWidth = input.clientWidth - padLeft - padRight;
+
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        let measuredPlaceholderWidth = -1;
+        if (ctx) {
+          ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          measuredPlaceholderWidth = ctx.measureText(input.placeholder).width;
+        }
+
+        return {
+          placeholder: input.placeholder,
+          value: input.value,
+          fontSize,
+          lineHeight,
+          clientWidth: input.clientWidth,
+          clientHeight: input.clientHeight,
+          scrollHeight: input.scrollHeight,
+          scrollWidth: input.scrollWidth,
+          rectHeight: rect.height,
+          sendBtnHeight: sendRect.height,
+          expectedSingleLineHeight: lineHeight + padTop + padBottom + borderTop + borderBottom,
+          innerWidth,
+          measuredPlaceholderWidth,
+          isFocused: document.activeElement === input,
+          inputTextOverflow: style.textOverflow,
+          placeholderWhiteSpace: placeholderStyle.whiteSpace,
+          placeholderOverflow: placeholderStyle.overflow,
+          placeholderTextOverflow: placeholderStyle.textOverflow,
+          pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+
+      expect(metrics.value).toBe("");
+      expect(metrics.placeholder).toBe(expectedPlaceholder);
+      // Must stay >= 16px to prevent iOS Safari auto-zoom on focus
+      expect(metrics.fontSize).toBeGreaterThanOrEqual(16);
+      // Single-line initial height without wrapping or clipping
+      expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight + 1);
+      expect(Math.abs(metrics.rectHeight - metrics.expectedSingleLineHeight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(metrics.rectHeight - metrics.sendBtnHeight)).toBeLessThanOrEqual(1);
+      // Placeholder text fits comfortably on one line inside content width
+      expect(metrics.measuredPlaceholderWidth).toBeGreaterThan(0);
+      expect(metrics.measuredPlaceholderWidth).toBeLessThanOrEqual(metrics.innerWidth);
+      // Placeholder CSS enforces single-line ellipsis even on narrower viewports
+      expect(metrics.inputTextOverflow).toBe("ellipsis");
+      expect(metrics.placeholderWhiteSpace).toBe("nowrap");
+      expect(metrics.placeholderOverflow).toBe("hidden");
+      if (!metrics.isFocused) {
+        expect(metrics.placeholderTextOverflow).toBe("ellipsis");
+      }
+      // Zero horizontal overflow
+      expect(metrics.pageOverflow).toBeLessThanOrEqual(0);
+    };
+
+    // Verify EN composer placeholder fits cleanly on 1 line at 375px
+    await assertComposerPlaceholderFits("Note, URL, or file");
+
     // Post an ultra-long unbroken URL to verify wrapping on 375px iPhone width in EN
     await page
       .locator("#composer-input")
@@ -361,10 +435,11 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     );
     expect(appOverflowEn).toBeLessThanOrEqual(0);
 
-    // Switch back to JA inside unlocked app via More menu and verify 375px JA overflow
+    // Switch back to JA inside unlocked app via More menu and verify 375px JA overflow + placeholder fit
     await page.locator("#more-button").click();
     await page.locator("#menu-lang").click();
     await expect(page.locator(".item").first()).toContainText("コピー");
+    await assertComposerPlaceholderFits("メモ・URL・画像");
 
     // Post 12 items so the timeline overflows multiple mobile viewports, then reload and verify scroll-to-bottom!
     for (let i = 1; i <= 12; i++) {
@@ -420,6 +495,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(appOverflowJa).toBeLessThanOrEqual(0);
+    await assertComposerPlaceholderFits("メモ・URL・画像");
 
     const pageCsp = await page.evaluate(
       () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
