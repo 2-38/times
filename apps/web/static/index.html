@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>times</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!--
+      Ultra-minimal layout matching txt.2-38.com:
+      no title bar, no sidebar, no tag manager, no chrome clutter.
+      Only the decrypted timeline and the bottom composer (attach, input, send, more).
+    -->
+    <main id="app" class="app" hidden>
+      <div id="search-bar" class="search-bar" hidden>
+        <input
+          id="search-input"
+          class="search-input"
+          type="search"
+          placeholder="端末内で検索…"
+          aria-label="端末内で検索"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="search-close" class="text-button" type="button">閉じる</button>
+      </div>
+
+      <section id="timeline-wrap" class="timeline-wrap" aria-label="タイムライン">
+        <button id="load-more" class="load-more" type="button" hidden>前の投稿を読み込む</button>
+        <p id="empty-state" class="empty-state" hidden>まだ投稿はありません。下の欄から書くか、画像を貼り付けてください。</p>
+        <ol id="timeline" class="timeline"></ol>
+      </section>
+
+      <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+        <span>ファイルをドロップして添付</span>
+      </div>
+
+      <footer id="composer" class="composer">
+        <div id="staged-files" class="staged-files" hidden></div>
+        <div class="composer-row">
+          <button
+            id="attach-button"
+            class="icon-button"
+            type="button"
+            title="添付"
+            aria-label="添付"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                d="M16.5 6.5 8.9 14.1a3 3 0 1 0 4.2 4.2l7.6-7.6a5 5 0 0 0-7.1-7.1L5.9 11.3a7 7 0 0 0 9.9 9.9"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          <textarea
+            id="composer-input"
+            class="composer-input"
+            rows="1"
+            placeholder="メモ・URL・画像を貼る…"
+            aria-label="投稿を入力"
+          ></textarea>
+
+          <button
+            id="send-button"
+            class="icon-button send-button"
+            type="button"
+            title="送信 (Cmd/Ctrl+Enter)"
+            aria-label="送信"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                d="M12 19V5m0 0-5.5 5.5M12 5l5.5 5.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            id="more-button"
+            class="icon-button"
+            type="button"
+            title="その他"
+            aria-label="その他"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="5" cy="12" r="1.6" fill="currentColor" />
+              <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+              <circle cx="19" cy="12" r="1.6" fill="currentColor" />
+            </svg>
+          </button>
+        </div>
+      </footer>
+
+      <input id="file-input" class="visually-hidden" type="file" multiple />
+    </main>
+
+    <!-- Gate screen: unauthenticated / locked / PRF-unsupported fallback -->
+    <section id="gate" class="gate">
+      <div class="gate-card">
+        <h1 class="gate-title" id="gate-title">メールアドレスなしで、自分だけの #times を。</h1>
+        <p class="gate-body" id="gate-body">
+          パスキーで暗号化された、あなた専用のタイムライン兼クリップボードです。
+          本文も添付ファイルも端末で暗号化され、サーバーには暗号文だけが保存されます。
+        </p>
+        <div class="gate-actions" id="gate-actions"></div>
+        <details class="gate-details" id="gate-details">
+          <summary>復旧キーで開く（PRF 非対応端末向け）</summary>
+          <label class="field">
+            <span>復旧キー (TMS1.…)</span>
+            <textarea
+              id="recovery-input"
+              rows="3"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+            ></textarea>
+          </label>
+          <button id="recovery-submit" class="button secondary" type="button">復旧キーで開く</button>
+        </details>
+        <p class="gate-footnote" id="gate-footnote" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <!-- More menu (native popover/dialog) -->
+    <dialog id="more-menu" class="menu-dialog" aria-label="その他の操作">
+      <div class="menu">
+        <button id="menu-search" type="button">端末内で検索</button>
+        <button id="menu-devices" type="button">パスキー・端末管理</button>
+        <button id="menu-cli-link" type="button">CLI 端末を承認</button>
+        <button id="menu-logout" type="button">ログアウト</button>
+        <button id="menu-delete-account" class="danger" type="button">アカウントを削除</button>
+      </div>
+    </dialog>
+
+    <!-- Reusable modal dialog for passkeys/devices, CLI approval, recovery key, delete confirmation -->
+    <dialog id="dialog" class="dialog">
+      <h2 id="dialog-title" class="dialog-title"></h2>
+      <div id="dialog-body" class="dialog-body"></div>
+      <div id="dialog-actions" class="dialog-actions"></div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="/__APP_BUNDLE__"></script>
+  </body>
+</html>

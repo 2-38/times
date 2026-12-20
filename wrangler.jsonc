@@ -1,0 +1,49 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "times",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "apps/web/dist",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "single-page-application"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
+  "vars": {
+    "APP_ORIGIN": "https://times.2-38.com",
+    "WEBAUTHN_RP_ID": "times.2-38.com",
+    "WEBAUTHN_RP_NAME": "times",
+    "REGISTRATION_MODE": "open",
+    "ACCOUNT_MAX_BYTES": "1073741824",
+    "ACCOUNT_MAX_ITEMS": "5000",
+    "GLOBAL_MAX_BYTES": "10737418240"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "times",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "times-media"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "times.2-38.com",
+      "custom_domain": true
+    }
+  ]
+}

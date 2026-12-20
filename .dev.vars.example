@@ -1,0 +1,2 @@
+# Local development secrets only (never commit .dev.vars or use these in production).
+RATE_LIMIT_SECRET=local-dev-rate-limit-secret-change-for-production-0123456789abcdef

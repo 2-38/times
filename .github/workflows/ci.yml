@@ -1,0 +1,77 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CF_SEND_TELEMETRY: "false"
+      DO_NOT_TRACK: "1"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: cp .dev.vars.example .dev.vars
+      - run: npm run check
+      - run: npx playwright install --with-deps chromium
+      - name: Run Playwright E2E against local wrangler dev
+        run: |
+          npm run dev &
+          DEV_PID=$!
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8798/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          npm run test:e2e
+          STATUS=$?
+          kill $DEV_PID || true
+          exit $STATUS
+      - run: npm run deploy:dry
+      - run: npm audit --audit-level=moderate
+      - name: Upload deterministic build-manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-manifest
+          path: apps/web/dist/.well-known/build-manifest.json
+          if-no-files-found: error
+
+  publish-manifest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-manifest
+      - name: Publish immutable GitHub Trust Anchor release for commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: build-${{ github.sha }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" build-manifest.json --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" build-manifest.json \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Build manifest ${GITHUB_SHA::12}" \
+              --notes "Deterministic SHA-256 build manifest for commit ${{ github.sha }}."
+          fi

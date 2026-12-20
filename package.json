@@ -1,0 +1,41 @@
+{
+  "name": "times",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "times.2-38.com - zero-knowledge personal #times and cross-device clipboard with passkeys",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "times": "./bin/times.mjs"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
+    "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
+    "typecheck": "npm run typecheck:worker && npm run typecheck:web",
+    "test:unit": "vitest run --config vitest.config.ts",
+    "test:worker": "mkdir -p .wrangler/tmp && TMPDIR=\"$PWD/.wrangler/tmp\" vitest run --config vitest.worker.config.ts",
+    "test:e2e": "mkdir -p .wrangler/tmp && TMPDIR=\"$PWD/.wrangler/tmp\" playwright test",
+    "build:web": "npm run build --workspace @times/web",
+    "dev": "node scripts/dev.mjs",
+    "deploy:dry": "npm run build:web && wrangler deploy --dry-run",
+    "deploy": "npm run build:web && wrangler deploy",
+    "check": "npm run typecheck && npm run build:web && npm run test:unit && npm run test:worker"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^4.20250919.0",
+    "@playwright/test": "^1.63.0",
+    "@types/node": "^22.20.4",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}
