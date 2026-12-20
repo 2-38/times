@@ -162,3 +162,9 @@ node bin/times.mjs attenuate --scopes times:read --ttl 3600 --out ./reader-agent
 ## 制約と注意事項 / Security Notes
 
 第三者による独立した暗号・セキュリティ監査は未実施です。GitHub マニフェスト照合は配信サーバーや CDN の改ざんを検知して遮断しますが、検証直後にブラウザだけを標的とする TOCTOU や端末上の悪意ある拡張機能は防げません。エージェントのローカル鍵ファイル（`0600`）は最小限の端末にのみ保管し、不要になった委任は「AI エージェント連携」から即時失効してください。
+
+## Feedback / 要望・不具合報告
+
+不具合や機能要望に気づいた場合は、公開 MCP `https://kan.2-38.com/mcp`（`get_feedback_challenge` → `submit_feedback`、`project: "kandotrun/times"`）から統一窓口へ送信できます。
+仕様・REST API: `https://kan.2-38.com/feedback`（英語版: `https://kan.2-38.com/en/feedback`）/ スキル: `https://kan.2-38.com/SKILL.md`。
+個人情報・秘密鍵・API キー・復号鍵・平文データなどの機密情報は絶対に送信しないでください。
