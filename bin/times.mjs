@@ -70,7 +70,11 @@ export function fromBase64Url(input) {
     if (c3 === undefined) break;
     out.push(((c2 & 0x03) << 6) | c3);
   }
-  return new Uint8Array(out);
+  const bytes = new Uint8Array(out);
+  if (toBase64Url(bytes) !== input) {
+    throw new TypeError("non-canonical base64url");
+  }
+  return bytes;
 }
 
 function sha256Hex(bytes) {

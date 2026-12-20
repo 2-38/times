@@ -138,9 +138,12 @@ describe("recovery key (TMS1) & PRF fallback", () => {
     });
     expect(restored).toEqual(vmk);
 
-    // Tampered checksum rejected
-    const bad = formatted.slice(0, -1) + (formatted.endsWith("A") ? "B" : "A");
-    await expect(parseRecoveryKey(bad)).rejects.toThrow(/checksum/i);
+    // Tampered checksum rejected (flip first char of checksum segment so real checksum bits change)
+    const segs = formatted.split(".");
+    const cs = segs[3]!;
+    const badCs = (cs.startsWith("A") ? "B" : "A") + cs.slice(1);
+    const bad = `${segs[0]}.${segs[1]}.${segs[2]}.${badCs}`;
+    await expect(parseRecoveryKey(bad)).rejects.toThrow(/checksum|non-canonical/i);
   });
 });
 

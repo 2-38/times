@@ -46,5 +46,9 @@ export function fromBase64Url(input: string): Uint8Array {
     if (c3 === undefined) break;
     out.push(((c2 & 0x03) << 6) | c3);
   }
-  return new Uint8Array(out);
+  const bytes = new Uint8Array(out);
+  if (toBase64Url(bytes) !== input) {
+    throw new TypeError("fromBase64Url: non-canonical encoding");
+  }
+  return bytes;
 }
