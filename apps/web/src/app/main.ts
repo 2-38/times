@@ -64,7 +64,10 @@ const timelineEl = document.getElementById("timeline") as HTMLOListElement;
 const dropOverlayEl = document.getElementById("drop-overlay") as HTMLElement;
 const dropOverlaySpan = dropOverlayEl.querySelector("span") as HTMLElement;
 
+const composerEl = document.getElementById("composer") as HTMLElement;
+const composerStatusEl = document.getElementById("composer-status") as HTMLElement;
 const stagedFilesEl = document.getElementById("staged-files") as HTMLElement;
+const composerGrowEl = document.getElementById("composer-grow") as HTMLElement;
 const attachBtn = document.getElementById("attach-button") as HTMLButtonElement;
 const fileInputEl = document.getElementById("file-input") as HTMLInputElement;
 const composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement;
@@ -99,6 +102,15 @@ let pendingShareToken: string | null = null;
 let pollTimer: number | null = null;
 let pinToBottom = true;
 let programmaticScrollUntil = 0;
+
+const INLINE_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+]);
 
 const objectUrls = new Map<string, string>();
 const decryptedBlobs = new Map<string, Blob>();
@@ -165,6 +177,11 @@ function handleToggleLanguage(): void {
   } else {
     showGate(currentGateMode);
   }
+}
+
+function setComposerStatus(message: string): void {
+  composerStatusEl.textContent = message;
+  composerStatusEl.hidden = message.length === 0;
 }
 
 function showToast(message: string): void {
@@ -459,6 +476,8 @@ async function enterUnlockedApp(activeVault: VaultState): Promise<void> {
   revokeAllObjectUrls();
   gateEl.hidden = true;
   appEl.hidden = false;
+  setComposerStatus("");
+  syncComposerHeight();
 
   await refreshTimeline({ scrollToBottom: true });
 
@@ -619,7 +638,7 @@ function buildItemElement(item: DecryptedItem): HTMLLIElement {
     attContainer.className = "item-attachments";
 
     for (const att of item.attachments) {
-      if (att.mime.startsWith("image/")) {
+      if (INLINE_IMAGE_MIMES.has(att.mime.toLowerCase())) {
         const wrap = document.createElement("div");
         wrap.className = "att-image-wrap";
 
@@ -780,9 +799,11 @@ async function handleDeleteItem(id: string): Promise<void> {
 /* Composer, File Staging, Paste, Drag & Drop, Share Target            */
 /* ------------------------------------------------------------------ */
 
-function syncComposerRows(): void {
-  const lines = composerInputEl.value.split("\n").length;
-  composerInputEl.rows = Math.min(6, Math.max(1, lines));
+function syncComposerHeight(): void {
+  composerGrowEl.dataset.replicatedValue = composerInputEl.value;
+  if (composerInputEl.scrollHeight <= composerInputEl.clientHeight + 2) {
+    composerInputEl.scrollTop = 0;
+  }
 }
 
 function renderStagedFiles(): void {
@@ -796,7 +817,11 @@ function renderStagedFiles(): void {
 
     const name = document.createElement("span");
     name.className = "staged-chip-name";
-    name.textContent = `${file.name} (${formatBytes(file.size)})`;
+    name.textContent = file.name;
+
+    const size = document.createElement("span");
+    size.className = "staged-chip-size";
+    size.textContent = formatBytes(file.size);
 
     const rm = document.createElement("button");
     rm.type = "button";
@@ -808,7 +833,7 @@ function renderStagedFiles(): void {
       renderStagedFiles();
     });
 
-    chip.append(name, rm);
+    chip.append(name, size, rm);
     stagedFilesEl.appendChild(chip);
   }
 }
@@ -848,7 +873,7 @@ async function handleSend(): Promise<void> {
       uploadChunk: (attId, itemId, idx, count, cipher) =>
         api.uploadAttachmentChunk(attId, itemId, idx, count, cipher),
       onProgress: (done, total) => {
-        if (total > 1) showToast(t().uploadingProgressToast(done, total));
+        if (total > 1) setComposerStatus(t().uploadingProgressToast(done, total));
       },
     });
 
@@ -864,7 +889,7 @@ async function handleSend(): Promise<void> {
     });
 
     composerInputEl.value = "";
-    syncComposerRows();
+    syncComposerHeight();
     stagedFiles = [];
     renderStagedFiles();
     pinToBottom = true;
@@ -873,6 +898,7 @@ async function handleSend(): Promise<void> {
   } catch (error) {
     showToast(friendlyError(error));
   } finally {
+    setComposerStatus("");
     sending = false;
     sendBtn.disabled = false;
     composerInputEl.focus();
@@ -903,7 +929,7 @@ async function consumePendingShare(token: string): Promise<void> {
     composerInputEl.value = composerInputEl.value
       ? `${composerInputEl.value}\n${shared.text}`
       : shared.text;
-    syncComposerRows();
+    syncComposerHeight();
   }
   if (shared.files.length > 0) {
     addFilesToStage(
@@ -1223,6 +1249,10 @@ async function handleLogout(callApi = true): Promise<void> {
   vault = null;
   items = [];
   stagedFiles = [];
+  composerInputEl.value = "";
+  syncComposerHeight();
+  setComposerStatus("");
+  renderStagedFiles();
   searchQuery = "";
   searchBarEl.hidden = true;
   revokeAllObjectUrls();
@@ -1281,7 +1311,9 @@ function friendlyError(error: unknown): string {
 
 gateLangToggleBtn.addEventListener("click", () => handleToggleLanguage());
 
-composerInputEl.addEventListener("input", () => syncComposerRows());
+composerInputEl.addEventListener("input", () => syncComposerHeight());
+composerInputEl.addEventListener("compositionupdate", () => syncComposerHeight());
+composerInputEl.addEventListener("compositionend", () => syncComposerHeight());
 
 composerInputEl.addEventListener("keydown", (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -1413,7 +1445,7 @@ window.addEventListener(
   { passive: true },
 );
 
-// Follow timeline height growth (e.g., async decrypted images painting) only while pinned to bottom
+// Follow timeline & composer height changes only while pinned to bottom
 if (typeof ResizeObserver !== "undefined") {
   const observer = new ResizeObserver(() => {
     if (pinToBottom && !appEl.hidden && items.length > 0) {
@@ -1421,6 +1453,7 @@ if (typeof ResizeObserver !== "undefined") {
     }
   });
   observer.observe(timelineEl);
+  observer.observe(composerEl);
 }
 
 window.addEventListener("pagehide", () => {

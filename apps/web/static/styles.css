@@ -81,7 +81,6 @@
     "Noto Sans CJK JP", system-ui, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   --pad-inline: 16px;
-  --composer-min-height: 64px;
 }
 
 @media (min-width: 720px) {
@@ -167,7 +166,7 @@ body {
   padding: 0;
   background-color: var(--ground);
   color: var(--ink);
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-text-size-adjust: 100%;
 }
 
@@ -253,7 +252,7 @@ body {
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
-  padding: 16px var(--pad-inline) calc(var(--composer-min-height) + env(safe-area-inset-bottom, 0px) + 56px);
+  padding: 16px var(--pad-inline) 20px;
   display: flex;
   flex-direction: column;
 }
@@ -441,26 +440,85 @@ body {
 }
 
 /* ------------------------------------------------------------------ */
-/* Bottom composer bar                                                 */
+/* Bottom composer card (2-row auto-growing card, strict CSP)          */
 /* ------------------------------------------------------------------ */
 
 .composer {
-  position: fixed;
-  inset: auto 0 0 0;
+  position: sticky;
+  bottom: 0;
   z-index: 20;
   background-color: var(--bar-bg);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border-top: 1px solid var(--line);
-  padding: 10px var(--pad-inline);
-  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  padding: 10px 0 calc(10px + env(safe-area-inset-bottom, 0px));
+}
+
+.composer-shell {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 0 var(--pad-inline);
+}
+
+.composer-card {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.composer-card:focus-within {
+  border-color: var(--ring);
+  box-shadow: var(--ring-halo), var(--shadow-card);
+}
+
+.composer-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background-color: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.composer-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: var(--accent);
+  flex-shrink: 0;
+  animation: composer-status-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes composer-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .staged-files {
-  max-width: 780px;
-  margin: 0 auto 8px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 10px 12px 2px;
+  min-width: 0;
 }
 
 .staged-chip {
@@ -468,62 +526,104 @@ body {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 10px;
+  min-width: 0;
+  padding: 4px 6px 4px 10px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
-  background-color: var(--surface);
+  background-color: var(--surface-muted);
+  color: var(--ink);
   font-size: 12px;
+  line-height: 1.4;
   box-shadow: var(--shadow-outline);
 }
 
 .staged-chip-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 200px;
+}
+
+.staged-chip-size {
+  font-family: var(--mono);
+  color: var(--muted);
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .staged-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   border: none;
+  border-radius: 999px;
   background-color: transparent;
   color: var(--muted);
   font: inherit;
+  font-size: 14px;
+  line-height: 1;
   cursor: pointer;
-  padding: 0 4px;
-  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
 }
 
 .staged-chip-remove:hover {
   color: var(--danger);
+  background-color: var(--danger-bg);
 }
 
-.composer-row {
-  max-width: 780px;
-  margin: 0 auto;
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
+.composer-grow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  min-width: 0;
+}
+
+.composer-grow::after,
+.composer-input {
+  box-sizing: border-box;
+  grid-area: 1 / 1 / 2 / 2;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 14px 8px;
+  border: 0;
+  font-family: var(--sans);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.5;
+  letter-spacing: normal;
+  word-spacing: normal;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  min-height: 44px;
+  max-height: min(180px, 32vh);
+  max-height: min(180px, 32dvh);
+  overflow-x: hidden;
+}
+
+.composer-grow::after {
+  content: attr(data-replicated-value) "\200B";
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
 }
 
 .composer-input {
-  flex: 1;
-  min-width: 0;
   display: block;
-  margin: 0;
-  font: inherit;
-  font-size: 16px;
-  line-height: 1.5;
-  min-height: 44px;
-  padding: 9px 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  background-color: var(--surface);
+  height: 100%;
+  background-color: transparent;
   color: var(--ink);
-  box-shadow: var(--inset-field);
   appearance: none;
   resize: none;
-  max-height: 180px;
-  overflow-x: hidden;
+  overflow-y: auto;
+  vertical-align: top;
 }
 
 .composer-input:placeholder-shown {
@@ -539,8 +639,21 @@ body {
 
 .composer-input:focus-visible {
   outline: none;
-  border-color: var(--ring);
-  box-shadow: var(--ring-halo);
+  box-shadow: none;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 10px;
+}
+
+.composer-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .icon-button {
@@ -548,8 +661,8 @@ body {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 44px;
-  height: 44px;
+  width: 42px;
+  height: 42px;
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 11px;
@@ -978,7 +1091,7 @@ body {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--composer-min-height) + env(safe-area-inset-bottom, 0px) + 18px);
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
   z-index: 50;
   transform: translateX(-50%);
   background-color: var(--ink);
@@ -989,7 +1102,14 @@ body {
   font-weight: 500;
   box-shadow: var(--shadow-card);
   max-width: calc(100vw - 32px);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  pointer-events: none;
+}
+
+body:has(#search-bar:not([hidden])) .toast {
+  top: calc(env(safe-area-inset-top, 0px) + 70px);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -997,5 +1117,6 @@ body {
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
   }
 }

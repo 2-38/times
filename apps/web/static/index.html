@@ -41,69 +41,83 @@
       </div>
 
       <footer id="composer" class="composer">
-        <div id="staged-files" class="staged-files" hidden></div>
-        <div class="composer-row">
-          <button
-            id="attach-button"
-            class="icon-button"
-            type="button"
-            title="添付"
-            aria-label="添付"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path
-                d="M16.5 6.5 8.9 14.1a3 3 0 1 0 4.2 4.2l7.6-7.6a5 5 0 0 0-7.1-7.1L5.9 11.3a7 7 0 0 0 9.9 9.9"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
+        <div class="composer-shell">
+          <div class="composer-card">
+            <div
+              id="composer-status"
+              class="composer-status"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></div>
+            <div id="staged-files" class="staged-files" hidden></div>
+            <div id="composer-grow" class="composer-grow" data-replicated-value="">
+              <textarea
+                id="composer-input"
+                class="composer-input"
+                rows="1"
+                placeholder="メモ・URL・画像"
+                aria-label="投稿を入力"
+              ></textarea>
+            </div>
+            <div class="composer-actions">
+              <div class="composer-actions-left">
+                <button
+                  id="attach-button"
+                  class="icon-button"
+                  type="button"
+                  title="添付"
+                  aria-label="添付"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path
+                      d="M16.5 6.5 8.9 14.1a3 3 0 1 0 4.2 4.2l7.6-7.6a5 5 0 0 0-7.1-7.1L5.9 11.3a7 7 0 0 0 9.9 9.9"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
 
-          <textarea
-            id="composer-input"
-            class="composer-input"
-            rows="1"
-            placeholder="メモ・URL・画像"
-            aria-label="投稿を入力"
-          ></textarea>
+                <button
+                  id="more-button"
+                  class="icon-button"
+                  type="button"
+                  title="その他"
+                  aria-label="その他"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <circle cx="5" cy="12" r="1.6" fill="currentColor" />
+                    <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+                    <circle cx="19" cy="12" r="1.6" fill="currentColor" />
+                  </svg>
+                </button>
+              </div>
 
-          <button
-            id="send-button"
-            class="icon-button send-button"
-            type="button"
-            title="送信 (Cmd/Ctrl+Enter)"
-            aria-label="送信"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path
-                d="M12 19V5m0 0-5.5 5.5M12 5l5.5 5.5"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
-
-          <button
-            id="more-button"
-            class="icon-button"
-            type="button"
-            title="その他"
-            aria-label="その他"
-            aria-haspopup="menu"
-            aria-expanded="false"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <circle cx="5" cy="12" r="1.6" fill="currentColor" />
-              <circle cx="12" cy="12" r="1.6" fill="currentColor" />
-              <circle cx="19" cy="12" r="1.6" fill="currentColor" />
-            </svg>
-          </button>
+              <button
+                id="send-button"
+                class="icon-button send-button"
+                type="button"
+                title="送信 (Cmd/Ctrl+Enter)"
+                aria-label="送信"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <path
+                    d="M12 19V5m0 0-5.5 5.5M12 5l5.5 5.5"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
         </div>
       </footer>
 

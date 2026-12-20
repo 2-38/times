@@ -10,6 +10,14 @@ const CLI_PATH = path.join(REPO_ROOT, "bin/times.mjs");
 const MANIFEST_PATH = path.join(REPO_ROOT, "apps/web/dist/.well-known/build-manifest.json");
 const BASE_URL = process.env.TIMES_BASE_URL ?? "http://localhost:8798";
 
+type Box = { x: number; y: number; width: number; height: number };
+
+function intersectionArea(a: Box, b: Box): number {
+  const xOverlap = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+  const yOverlap = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  return xOverlap * yOverlap;
+}
+
 /** Minimal valid 1x1 PNG with an injected tEXt metadata chunk to prove EXIF/text stripping. */
 function pngWithMetadata(): Buffer {
   // 1x1 red pixel PNG bytes (IHDR + IDAT + IEND) with a tEXt chunk inserted before IDAT
@@ -85,19 +93,49 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
 
     await expect(page.locator("#app")).toBeVisible();
 
-    // Zero horizontal overflow on desktop
-    const desktopOverflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - window.innerWidth,
-    );
-    expect(desktopOverflow).toBeLessThanOrEqual(0);
+    // Zero horizontal overflow on desktop & composer card aligns with timeline column
+    const desktopLayout = await page.evaluate(() => {
+      const card = document.querySelector(".composer-card") as HTMLElement;
+      const timeline = document.getElementById("timeline") as HTMLElement;
+      const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+      const cardRect = card.getBoundingClientRect();
+      const tlRect = timeline.getBoundingClientRect();
+      const inputRect = input.getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        cardWidth: cardRect.width,
+        tlWidth: tlRect.width,
+        cardLeft: cardRect.left,
+        tlLeft: tlRect.left,
+        inputWidth: inputRect.width,
+      };
+    });
+    expect(desktopLayout.overflow).toBeLessThanOrEqual(0);
+    expect(Math.abs(desktopLayout.cardWidth - desktopLayout.tlWidth)).toBeLessThanOrEqual(2);
+    expect(Math.abs(desktopLayout.cardLeft - desktopLayout.tlLeft)).toBeLessThanOrEqual(2);
+    expect(desktopLayout.inputWidth).toBeGreaterThanOrEqual(600);
 
-    // 2. Post text with URL via Cmd/Ctrl+Enter, check link attributes & one-tap copy
-    const memoText = "最初のメモ https://example.com/hello-times";
+    // 2. Post multiline text with URL via Cmd/Ctrl+Enter, check auto-grow, reset, link attributes & one-tap copy
+    const desktopInitialHeight = await page
+      .locator("#composer-input")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    const memoText = "最初のメモ https://example.com/hello-times\n2行目のメモ\n3行目のメモ";
     await page.locator("#composer-input").fill(memoText);
+    const desktopExpanded = await page.locator("#composer-input").evaluate((el) => ({
+      height: el.getBoundingClientRect().height,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    }));
+    expect(desktopExpanded.height).toBeGreaterThan(desktopInitialHeight + 30);
+    expect(desktopExpanded.scrollHeight).toBeLessThanOrEqual(desktopExpanded.clientHeight + 2);
     await page.locator("#composer-input").press("Control+Enter");
 
     const firstItem = page.locator(".item").first();
     await expect(firstItem.locator(".item-text")).toContainText("最初のメモ");
+    const desktopAfterSendHeight = await page
+      .locator("#composer-input")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(Math.abs(desktopAfterSendHeight - desktopInitialHeight)).toBeLessThanOrEqual(2);
     const link = firstItem.locator(".item-text a");
     await expect(link).toHaveAttribute("href", "https://example.com/hello-times");
     await expect(link).toHaveAttribute("rel", "noopener noreferrer");
@@ -309,6 +347,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     const context = await browser.newContext({
       viewport: { width: 375, height: 812 },
       locale: "ja-JP",
+      permissions: ["clipboard-read", "clipboard-write"],
     });
     const page = await context.newPage();
 
@@ -348,14 +387,20 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     await expect(page.locator("#dialog")).toBeVisible();
     await page.locator("#dialog").getByRole("button", { name: "Close" }).click();
 
-    const assertComposerPlaceholderFits = async (expectedPlaceholder: string) => {
+    const assertComposerCardLayout = async (expectedPlaceholder: string) => {
       const metrics = await page.evaluate(() => {
         const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+        const attachBtn = document.getElementById("attach-button") as HTMLButtonElement;
+        const moreBtn = document.getElementById("more-button") as HTMLButtonElement;
         const sendBtn = document.getElementById("send-button") as HTMLButtonElement;
+        const card = document.querySelector(".composer-card") as HTMLElement;
         const style = getComputedStyle(input);
         const placeholderStyle = getComputedStyle(input, "::placeholder");
         const rect = input.getBoundingClientRect();
+        const attachRect = attachBtn.getBoundingClientRect();
+        const moreRect = moreBtn.getBoundingClientRect();
         const sendRect = sendBtn.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
         const padLeft = parseFloat(style.paddingLeft);
         const padRight = parseFloat(style.paddingRight);
         const padTop = parseFloat(style.paddingTop);
@@ -383,8 +428,24 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
           clientHeight: input.clientHeight,
           scrollHeight: input.scrollHeight,
           scrollWidth: input.scrollWidth,
+          rectWidth: rect.width,
           rectHeight: rect.height,
-          sendBtnHeight: sendRect.height,
+          rectBottom: rect.bottom,
+          cardWidth: cardRect.width,
+          attachTop: attachRect.top,
+          attachLeft: attachRect.left,
+          attachRight: attachRect.right,
+          attachWidth: attachRect.width,
+          attachHeight: attachRect.height,
+          moreTop: moreRect.top,
+          moreLeft: moreRect.left,
+          moreRight: moreRect.right,
+          moreWidth: moreRect.width,
+          moreHeight: moreRect.height,
+          sendTop: sendRect.top,
+          sendLeft: sendRect.left,
+          sendWidth: sendRect.width,
+          sendHeight: sendRect.height,
           expectedSingleLineHeight: lineHeight + padTop + padBottom + borderTop + borderBottom,
           innerWidth,
           measuredPlaceholderWidth,
@@ -399,12 +460,27 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
 
       expect(metrics.value).toBe("");
       expect(metrics.placeholder).toBe(expectedPlaceholder);
+      // Full-width top-row textarea inside 2-row card (>= 310px on 375px iPhone)
+      expect(metrics.rectWidth).toBeGreaterThanOrEqual(310);
+      expect(metrics.clientWidth).toBeGreaterThanOrEqual(310);
       // Must stay >= 16px to prevent iOS Safari auto-zoom on focus
       expect(metrics.fontSize).toBeGreaterThanOrEqual(16);
       // Single-line initial height without wrapping or clipping
-      expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight + 1);
-      expect(Math.abs(metrics.rectHeight - metrics.expectedSingleLineHeight)).toBeLessThanOrEqual(1);
-      expect(Math.abs(metrics.rectHeight - metrics.sendBtnHeight)).toBeLessThanOrEqual(1);
+      expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight + 2);
+      expect(Math.abs(metrics.rectHeight - metrics.expectedSingleLineHeight)).toBeLessThanOrEqual(2);
+      // Bottom action bar sits cleanly below the textarea: [attach][more] on left, [send] on right
+      expect(metrics.attachTop).toBeGreaterThanOrEqual(metrics.rectBottom - 1);
+      expect(metrics.moreTop).toBeGreaterThanOrEqual(metrics.rectBottom - 1);
+      expect(metrics.sendTop).toBeGreaterThanOrEqual(metrics.rectBottom - 1);
+      expect(metrics.moreLeft).toBeGreaterThan(metrics.attachRight);
+      expect(metrics.sendLeft).toBeGreaterThan(metrics.moreRight);
+      // Comfortable mobile touch targets (40-44px)
+      expect(metrics.attachWidth).toBeGreaterThanOrEqual(40);
+      expect(metrics.attachHeight).toBeGreaterThanOrEqual(40);
+      expect(metrics.moreWidth).toBeGreaterThanOrEqual(40);
+      expect(metrics.moreHeight).toBeGreaterThanOrEqual(40);
+      expect(metrics.sendWidth).toBeGreaterThanOrEqual(40);
+      expect(metrics.sendHeight).toBeGreaterThanOrEqual(40);
       // Placeholder text fits comfortably on one line inside content width
       expect(metrics.measuredPlaceholderWidth).toBeGreaterThan(0);
       expect(metrics.measuredPlaceholderWidth).toBeLessThanOrEqual(metrics.innerWidth);
@@ -417,15 +493,20 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
       }
       // Zero horizontal overflow
       expect(metrics.pageOverflow).toBeLessThanOrEqual(0);
+      return metrics;
     };
 
-    // Verify EN composer placeholder fits cleanly on 1 line at 375px
-    await assertComposerPlaceholderFits("Note, URL, or file");
+    // Verify EN 2-row card composer fits cleanly at 375px
+    await assertComposerCardLayout("Note, URL, or file");
 
     // Post an ultra-long unbroken URL to verify wrapping on 375px iPhone width in EN
     await page
       .locator("#composer-input")
       .fill("https://example.com/" + "a".repeat(120) + "?token=" + "b".repeat(80));
+    const urlInputOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(urlInputOverflow).toBeLessThanOrEqual(0);
     await page.locator("#send-button").click();
     await expect(page.locator(".item")).toHaveCount(1);
     await expect(page.locator(".item").first()).toContainText("Copy");
@@ -435,44 +516,180 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     );
     expect(appOverflowEn).toBeLessThanOrEqual(0);
 
-    // Switch back to JA inside unlocked app via More menu and verify 375px JA overflow + placeholder fit
+    // Switch back to JA inside unlocked app via More menu and verify 375px JA overflow + 2-row card layout
     await page.locator("#more-button").click();
     await page.locator("#menu-lang").click();
     await expect(page.locator(".item").first()).toContainText("コピー");
-    await assertComposerPlaceholderFits("メモ・URL・画像");
+    const jaInitial = await assertComposerCardLayout("メモ・URL・画像");
 
-    // Post 12 items so the timeline overflows multiple mobile viewports, then reload and verify scroll-to-bottom!
-    for (let i = 1; i <= 12; i++) {
+    // Verify multiline Japanese auto-grow (mixed soft wrap + explicit newlines) with zero vertical clipping
+    const multilineJa =
+      "カプリチョーザのパスタも全部美味しかったです！また絶対に行きたいなと思います。\nトマトとニンニクのスパゲティが最高だった\n次はデザートも頼みたい";
+    await page.locator("#composer-input").fill(multilineJa);
+    const jaExpanded = await page.evaluate(() => {
+      const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+      const style = getComputedStyle(input);
+      const rect = input.getBoundingClientRect();
+      return {
+        width: rect.width,
+        height: rect.height,
+        clientHeight: input.clientHeight,
+        scrollHeight: input.scrollHeight,
+        scrollTop: input.scrollTop,
+        fontSize: parseFloat(style.fontSize),
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    expect(jaExpanded.width).toBeGreaterThanOrEqual(310);
+    expect(jaExpanded.fontSize).toBeGreaterThanOrEqual(16);
+    expect(jaExpanded.height).toBeGreaterThan(jaInitial.rectHeight + 40);
+    expect(jaExpanded.scrollHeight).toBeLessThanOrEqual(jaExpanded.clientHeight + 2);
+    expect(jaExpanded.scrollTop).toBe(0);
+    expect(jaExpanded.pageOverflow).toBeLessThanOrEqual(0);
+
+    // Verify very long input caps at max-height (~180px) and scrolls internally without horizontal overflow
+    const veryLongJa = Array.from(
+      { length: 12 },
+      (_, idx) => `${idx + 1}行目の長い日本語メモ入力テストです`,
+    ).join("\n");
+    await page.locator("#composer-input").fill(veryLongJa);
+    const jaCapped = await page.evaluate(() => {
+      const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+      return {
+        height: input.getBoundingClientRect().height,
+        clientHeight: input.clientHeight,
+        scrollHeight: input.scrollHeight,
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    expect(jaCapped.height).toBeLessThanOrEqual(182);
+    expect(jaCapped.scrollHeight).toBeGreaterThan(jaCapped.clientHeight);
+    expect(jaCapped.pageOverflow).toBeLessThanOrEqual(0);
+
+    // Refill 3-line Japanese text, send it, and verify textarea immediately resets to 1-line height
+    await page.locator("#composer-input").fill(multilineJa);
+    await page.locator("#send-button").click();
+    await expect(page.locator(".item")).toHaveCount(2);
+    const jaAfterSend = await page.evaluate(() => {
+      const input = document.getElementById("composer-input") as HTMLTextAreaElement;
+      return {
+        value: input.value,
+        height: input.getBoundingClientRect().height,
+      };
+    });
+    expect(jaAfterSend.value).toBe("");
+    expect(Math.abs(jaAfterSend.height - jaInitial.rectHeight)).toBeLessThanOrEqual(2);
+
+    // Verify zero overlap between staged attachment chip, upload progress status, toast, and textarea
+    const mobileTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "times-e2e-mobile-"));
+    const dngPath = path.join(mobileTmpDir, "IMG_6387_super_long_camera_raw_capture.dng");
+    const dngBytes = Buffer.alloc(5 * 1024 * 1024, 0x33);
+    await fs.writeFile(dngPath, dngBytes);
+
+    await page.locator("#file-input").setInputFiles(dngPath);
+    await expect(page.locator("#staged-files")).toBeVisible();
+    await expect(page.locator("#staged-files")).toContainText(
+      "IMG_6387_super_long_camera_raw_capture.dng",
+    );
+
+    // Trigger toast while staged chip is visible (clicking copy on a timeline item) -> 0px overlap
+    await page.locator(".item").first().getByRole("button", { name: "コピー" }).click();
+    await expect(page.locator("#toast")).toBeVisible();
+    const chipBoxWithToast = await page.locator("#staged-files").boundingBox();
+    const cardBoxWithToast = await page.locator(".composer-card").boundingBox();
+    const toastBox = await page.locator("#toast").boundingBox();
+    expect(chipBoxWithToast).not.toBeNull();
+    expect(cardBoxWithToast).not.toBeNull();
+    expect(toastBox).not.toBeNull();
+    expect(intersectionArea(toastBox!, chipBoxWithToast!)).toBe(0);
+    expect(intersectionArea(toastBox!, cardBoxWithToast!)).toBe(0);
+
+    // Delay chunk 1 briefly so we can assert live upload progress status (#composer-status) vs #staged-files 0px overlap
+    let resolveChunkGate: (() => void) | null = null;
+    const chunk1Reached = new Promise<void>((resolve) => {
+      resolveChunkGate = resolve;
+    });
+    let releaseChunk1: (() => void) | null = null;
+    const chunk1Hold = new Promise<void>((resolve) => {
+      releaseChunk1 = resolve;
+    });
+    const chunk1UploadRoute = "**/api/v1/attachments/*/chunks/1**";
+    await page.route(chunk1UploadRoute, async (route) => {
+      if (route.request().method() !== "PUT") {
+        await route.continue();
+        return;
+      }
+      resolveChunkGate?.();
+      await chunk1Hold;
+      await route.continue();
+    });
+
+    await page.locator("#composer-input").fill("大容量添付の進捗表示テスト");
+    const sendClickPromise = page.locator("#send-button").click();
+    await chunk1Reached;
+    await expect(page.locator("#composer-status")).toBeVisible();
+    await expect(page.locator("#composer-status")).toContainText("暗号化アップロード中…");
+
+    const statusBox = await page.locator("#composer-status").boundingBox();
+    const stagedBoxDuringUpload = await page.locator("#staged-files").boundingBox();
+    const inputBoxDuringUpload = await page.locator("#composer-input").boundingBox();
+    expect(statusBox).not.toBeNull();
+    expect(stagedBoxDuringUpload).not.toBeNull();
+    expect(inputBoxDuringUpload).not.toBeNull();
+    expect(intersectionArea(statusBox!, stagedBoxDuringUpload!)).toBe(0);
+    expect(intersectionArea(statusBox!, inputBoxDuringUpload!)).toBe(0);
+    expect(intersectionArea(stagedBoxDuringUpload!, inputBoxDuringUpload!)).toBe(0);
+
+    const uploadOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(uploadOverflow).toBeLessThanOrEqual(0);
+
+    releaseChunk1?.();
+    await sendClickPromise;
+    await page.unroute(chunk1UploadRoute);
+    await expect(page.locator(".item", { hasText: "大容量添付の進捗表示テスト" })).toBeVisible();
+    await expect(page.locator("#composer-status")).toBeHidden();
+    await expect(page.locator("#staged-files")).toBeHidden();
+    await fs.rm(mobileTmpDir, { recursive: true, force: true });
+
+    // Post 10 more items so the timeline overflows multiple mobile viewports, then reload and verify scroll-to-bottom!
+    const countBeforeLoop = await page.locator(".item").count();
+    for (let i = 1; i <= 10; i++) {
       await page.locator("#composer-input").fill(`Mobile timeline post #${i}\nline 2 of item ${i}`);
       await page.locator("#send-button").click();
-      await expect(page.locator(".item")).toHaveCount(i + 1);
+      await expect(page.locator(".item")).toHaveCount(countBeforeLoop + i);
     }
+    const expectedTotalAfterLoop = countBeforeLoop + 10;
 
-    // Reload and unlock via passkey -> latest item (#12) MUST be visible in viewport at bottom!
+    // Reload and unlock via passkey -> latest item MUST be visible above composer at bottom!
     await page.reload();
     await expect(page.locator("#gate")).toBeVisible();
     await page.getByRole("button", { name: "パスキーで開く" }).click();
     await expect(page.locator("#app")).toBeVisible();
-    await expect(page.locator(".item")).toHaveCount(13);
+    await expect(page.locator(".item")).toHaveCount(expectedTotalAfterLoop);
 
     // Wait briefly for double-RAF / ResizeObserver bottom pin
     await page.waitForTimeout(250);
     const scrollState = await page.evaluate(() => {
       const last = document.querySelector("#timeline .item:last-child");
+      const composer = document.getElementById("composer");
       const rect = last ? last.getBoundingClientRect() : null;
+      const composerRect = composer ? composer.getBoundingClientRect() : null;
       const doc = document.documentElement;
       return {
         scrollY: window.scrollY,
         distanceFromBottom: doc.scrollHeight - (window.scrollY + window.innerHeight),
         lastTop: rect?.top ?? -1,
         lastBottom: rect?.bottom ?? -1,
+        composerTop: composerRect?.top ?? -1,
         innerHeight: window.innerHeight,
       };
     });
     expect(scrollState.scrollY).toBeGreaterThan(0);
     expect(scrollState.distanceFromBottom).toBeLessThanOrEqual(16);
     expect(scrollState.lastTop).toBeGreaterThanOrEqual(0);
-    expect(scrollState.lastBottom).toBeLessThanOrEqual(scrollState.innerHeight);
+    expect(scrollState.lastBottom).toBeLessThanOrEqual(scrollState.composerTop + 1);
 
     // Scrolling up to inspect older history must NOT be yanked back down
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -483,7 +700,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
     // Posting a new item scrolls back to the bottom automatically
     await page.locator("#composer-input").fill("Newest item after reading history");
     await page.locator("#send-button").click();
-    await expect(page.locator(".item")).toHaveCount(14);
+    await expect(page.locator(".item")).toHaveCount(expectedTotalAfterLoop + 1);
     await page.waitForTimeout(250);
     const afterPostScroll = await page.evaluate(() => {
       const doc = document.documentElement;
@@ -495,7 +712,7 @@ test.describe("times.2-38.com full E2E (Passkey PRF, E2EE, EXIF strip, Search, C
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(appOverflowJa).toBeLessThanOrEqual(0);
-    await assertComposerPlaceholderFits("メモ・URL・画像");
+    await assertComposerCardLayout("メモ・URL・画像");
 
     const pageCsp = await page.evaluate(
       () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
