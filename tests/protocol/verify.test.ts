@@ -397,6 +397,16 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         expected: /unsupported <title> inside <select>/i,
       },
       {
+        label: "SVG SMIL set/animate javascript URI must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><a id="x"><text>click</text></a><set href="#x" attributeName="href" to="javascript:alert(1)"/></svg></body></html>`,
+        expected: /javascript:|unsupported SVG/i,
+      },
+      {
+        label: "SVG animate values list with javascript URI must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><animate attributeName="href" values="#ok;javascript:alert(1)"/></svg></body></html>`,
+        expected: /javascript:|unsupported SVG/i,
+      },
+      {
         label: "uppercase hex entity in javascript URI must be decoded and rejected",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><a href="java&#X73;cript:alert(1)">x</a></body></html>`,
         expected: /javascript:/i,

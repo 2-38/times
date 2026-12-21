@@ -430,6 +430,33 @@ const URI_ATTR_NAMES = new Set([
   "longdesc",
   "ping",
   "usemap",
+  "codebase",
+  "dynsrc",
+  "lowsrc",
+  "srcdoc",
+  "to",
+  "from",
+  "by",
+]);
+
+const ALLOWED_SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "clippath",
+  "mask",
+  "pattern",
+  "lineargradient",
+  "radialgradient",
+  "stop",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
 ]);
 
 function isAsciiWhitespace(ch) {
@@ -863,8 +890,12 @@ function scanHtmlElements(html, options = {}) {
     if (!inForeign && tagName === "math") {
       noteUnsupportedForeign("unsupported foreign element <math>");
     }
-    if (inForeign && activeNs === "svg" && SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
-      noteUnsupportedForeign(`unsupported SVG HTML integration point <${tagName}>`);
+    if (inForeign && activeNs === "svg") {
+      if (SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
+        noteUnsupportedForeign(`unsupported SVG HTML integration point <${tagName}>`);
+      } else if (!ALLOWED_SVG_TAGS.has(tagName)) {
+        noteUnsupportedForeign(`unsupported SVG element <${tagName}>`);
+      }
     }
 
     if (!inForeign && nsStack.length > 0 && HTML_P_CLOSING_TAGS.has(tagName)) {
@@ -995,6 +1026,18 @@ function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
         throw new Error(`HTML integrity violation: inline event handler detected (${attr.name})`);
       }
       if (URI_ATTR_NAMES.has(attr.name) && isJavaScriptUri(attr.value)) {
+        throw new Error(`HTML integrity violation: javascript: URI detected in ${attr.name}`);
+      }
+      if (
+        attr.name === "values" &&
+        attr.value.split(";").some((entry) => isJavaScriptUri(entry))
+      ) {
+        throw new Error("HTML integrity violation: javascript: URI detected in values");
+      }
+      if (
+        (attr.name === "srcset" || attr.name === "imagesrcset") &&
+        attr.value.split(",").some((entry) => isJavaScriptUri(entry))
+      ) {
         throw new Error(`HTML integrity violation: javascript: URI detected in ${attr.name}`);
       }
     }
