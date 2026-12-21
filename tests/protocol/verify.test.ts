@@ -33,7 +33,12 @@ afterEach(async () => {
   }
 });
 
-async function startFixture(options?: { omitGitHubRelease?: boolean }): Promise<FixtureServers> {
+async function startFixture(options?: {
+  omitGitHubRelease?: boolean;
+  draft?: boolean;
+  targetCommitish?: string;
+  assetUrlOverride?: string;
+}): Promise<FixtureServers> {
   const html = `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`;
   const appJs = `console.log("times");`;
   const swJs = `self.addEventListener("install", () => {});`;
@@ -95,10 +100,12 @@ async function startFixture(options?: { omitGitHubRelease?: boolean }): Promise<
       res.end(
         JSON.stringify({
           tag_name: `build-${COMMIT}`,
+          draft: options?.draft ?? false,
+          target_commitish: options?.targetCommitish ?? COMMIT,
           assets: [
             {
               name: "build-manifest.json",
-              url: `${githubApiUrl}/assets/build-manifest.json`,
+              url: options?.assetUrlOverride ?? `${githubApiUrl}/assets/build-manifest.json`,
             },
           ],
         }),
@@ -189,5 +196,53 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         allowUnverifiedLocal: true,
       }),
     ).rejects.toThrow(/strictly forbidden for remote origins/i);
+  });
+
+  it("fails closed on draft GitHub releases, target_commitish mismatch, and untrusted asset hosts", async () => {
+    const draftFx = await startFixture({ draft: true });
+    await expect(
+      verifyDeployment({ origin: draftFx.originUrl, githubApiBase: draftFx.githubApiUrl }),
+    ).rejects.toThrow(/draft/i);
+
+    const mismatchFx = await startFixture({ targetCommitish: "b".repeat(40) });
+    await expect(
+      verifyDeployment({ origin: mismatchFx.originUrl, githubApiBase: mismatchFx.githubApiUrl }),
+    ).rejects.toThrow(/target_commitish/i);
+
+    const badHostFx = await startFixture({
+      assetUrlOverride: "https://evil.example/build-manifest.json",
+    });
+    await expect(
+      verifyDeployment({ origin: badHostFx.originUrl, githubApiBase: badHostFx.githubApiUrl }),
+    ).rejects.toThrow(/untrusted.*asset host/i);
+  });
+
+  it("fails closed on unquoted stylesheet links, multi-token rel lists, and unverified modulepreload links", async () => {
+    const cases = [
+      {
+        label: "unquoted stylesheet link",
+        html: `<!doctype html><html><head><link rel=stylesheet href=https://evil.example/x.css></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+      },
+      {
+        label: "multi-token alternate stylesheet",
+        html: `<!doctype html><html><head><link rel="alternate stylesheet" href="https://evil.example/x.css"></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+      },
+      {
+        label: "unverified modulepreload link",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /><link rel="modulepreload" href="https://evil.example/evil.js" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+      },
+    ];
+
+    for (const tc of cases) {
+      const fx = await startFixture();
+      const buf = Buffer.from(tc.html);
+      fx.originFiles.set("/", buf);
+      fx.ghManifest.files["/"] = sha256(buf);
+      fx.originFiles.set("/.well-known/build-manifest.json", Buffer.from(JSON.stringify(fx.ghManifest)));
+      await expect(
+        verifyDeployment({ origin: fx.originUrl, githubApiBase: fx.githubApiUrl }),
+        tc.label,
+      ).rejects.toThrow(/unverified link href/i);
+    }
   });
 });

@@ -334,6 +334,13 @@ export function stripImageMetadata(bytes) {
 /* Fail-Closed Build Manifest & GitHub Trust Anchor Verification       */
 /* ------------------------------------------------------------------ */
 
+const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+
 function isLoopbackOrigin(originUrl) {
   const host = originUrl.hostname;
   return (
@@ -369,7 +376,7 @@ function validateManifestShape(manifest, label) {
     throw new Error(`${label}: files map is empty`);
   }
   for (const [p, digest] of entries) {
-    if (!p.startsWith("/") || p.includes("..")) {
+    if (!p.startsWith("/") || p.includes("..") || p.includes("\\") || p.includes("?") || p.includes("#")) {
       throw new Error(`${label}: invalid file path ${p}`);
     }
     if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
@@ -414,8 +421,8 @@ function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
     if (body.trim().length > 0) {
       throw new Error("HTML integrity violation: inline <script> body detected");
     }
-    const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-    const src = srcMatch?.[1] ?? srcMatch?.[2];
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
+    const src = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3];
     if (!src) {
       throw new Error("HTML integrity violation: <script> missing src attribute");
     }
@@ -431,13 +438,18 @@ function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
   const linkRegex = /<link\b([^>]*)>/gi;
   while ((match = linkRegex.exec(html)) !== null) {
     const attrs = match[1];
-    if (/\brel\s*=\s*(?:"stylesheet"|'stylesheet')/i.test(attrs)) {
-      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-      const href = hrefMatch?.[1] ?? hrefMatch?.[2];
-      if (!href) throw new Error("HTML integrity violation: stylesheet <link> missing href");
+    const relMatch = /\brel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
+    const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (relTokens.includes("stylesheet") || relTokens.includes("modulepreload")) {
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
+      const href = hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3];
+      if (!href) throw new Error("HTML integrity violation: stylesheet/modulepreload <link> missing href");
       const resolved = new URL(href, originUrl);
       if (resolved.origin !== originUrl.origin || !allowedPaths.has(resolved.pathname)) {
-        throw new Error(`HTML integrity violation: unverified stylesheet href ${href}`);
+        throw new Error(`HTML integrity violation: unverified link href ${href}`);
       }
     }
   }
@@ -459,6 +471,8 @@ async function fetchRawBytes(url, headers = {}) {
 
 async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
   const base = githubApiBase.replace(/\/+$/, "");
+  const apiBaseUrl = new URL(base);
+  const isLocalGithubApi = isLoopbackOrigin(apiBaseUrl);
   const tag = `build-${commit}`;
   const releaseUrl = `${base}/repos/${REPOSITORY}/releases/tags/${encodeURIComponent(tag)}`;
   const ghHeaders = {
@@ -481,8 +495,16 @@ async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
     );
   }
   const release = await releaseRes.json();
+  if (!release || release.draft === true) {
+    throw new Error(`GitHub trust anchor release ${tag} is invalid or draft. Failing closed.`);
+  }
   if (release.tag_name !== tag) {
     throw new Error(`GitHub release tag mismatch: expected ${tag}, got ${release.tag_name}`);
+  }
+  if (release.target_commitish !== commit) {
+    throw new Error(
+      `GitHub release ${tag} target_commitish mismatch: expected ${commit}, got ${String(release.target_commitish)}`,
+    );
   }
 
   const assets = Array.isArray(release.assets) ? release.assets : [];
@@ -495,19 +517,38 @@ async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
   if (typeof assetUrl !== "string" || !assetUrl) {
     throw new Error("GitHub manifest asset missing download URL");
   }
+  const parsedAssetUrl = new URL(assetUrl);
+  const isTrustedAssetUrl = (u) =>
+    (u.protocol === "https:" && ALLOWED_GITHUB_ASSET_HOSTS.has(u.hostname)) ||
+    (isLocalGithubApi && isLoopbackOrigin(u));
+  if (!isTrustedAssetUrl(parsedAssetUrl)) {
+    throw new Error(`Untrusted GitHub asset host: ${parsedAssetUrl.hostname}. Failing closed.`);
+  }
+
+  const assetHeaders = {
+    accept: "application/octet-stream",
+    "user-agent": "times-cli/0.2.0",
+  };
+  if (process.env.GITHUB_TOKEN && parsedAssetUrl.origin === apiBaseUrl.origin) {
+    assetHeaders.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
   const assetRes = await fetch(assetUrl, {
     method: "GET",
     redirect: "follow",
     cache: "no-store",
-    headers: {
-      accept: "application/octet-stream",
-      "user-agent": "times-cli/0.2.0",
-      ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
-    },
+    headers: assetHeaders,
     signal: AbortSignal.timeout(15_000),
   });
   if (!assetRes.ok) {
     throw new Error(`Failed to download GitHub manifest asset (HTTP ${assetRes.status})`);
+  }
+  if (assetRes.url) {
+    const finalAssetUrl = new URL(assetRes.url);
+    if (!isTrustedAssetUrl(finalAssetUrl)) {
+      throw new Error(
+        `Untrusted redirected GitHub asset host: ${finalAssetUrl.hostname}. Failing closed.`,
+      );
+    }
   }
   const raw = await assetRes.text();
   return {
@@ -526,6 +567,9 @@ export async function verifyDeployment(options = {}) {
     originUrl = new URL(originStr);
   } catch {
     throw new Error(`invalid origin URL: ${originStr}`);
+  }
+  if (originUrl.username || originUrl.password) {
+    throw new Error("origin URL must not contain embedded credentials");
   }
   const loopback = isLoopbackOrigin(originUrl);
   if (!loopback && originUrl.protocol !== "https:") {
