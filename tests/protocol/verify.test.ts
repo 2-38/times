@@ -311,6 +311,61 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><title><textarea><!--</textarea><script src="/unverified.js"></script></title></svg></body></html>`,
         expected: /unverified script src/i,
       },
+      {
+        label: "slash followed by whitespace on svg start tag is not self-closing",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg/ ><title><iframe src="https://evil.example"></iframe></title></svg></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "MathML integration tag mi inside SVG must not switch to HTML namespace",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><mi><title><iframe src="https://evil.example"></iframe></title></mi></svg></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "quoted attribute inside closing tag must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></x a="><!--"><iframe src="https://evil.example"></iframe></body></html>`,
+        expected: /malformed end tag/i,
+      },
+      {
+        label: "quoted attribute inside textarea closing tag must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><textarea></textarea a="><!--"><iframe src="https://evil.example"></iframe></body></html>`,
+        expected: /malformed closing tag/i,
+      },
+      {
+        label: "noscript raw text in scripting-enabled browser must not let inner textarea hide following iframe",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><noscript><textarea></noscript><iframe src="https://evil.example"></iframe></textarea></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "unsafe elements inside noscript must also be rejected for scripting-disabled browsers",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><noscript><iframe src="https://evil.example"></iframe></noscript></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "MathML annotation-xml with duplicate encoding must follow first attribute",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><math><annotation-xml encoding="image/svg+xml" encoding="text/html"><title><p><iframe src="https://evil.example"></iframe></p></title></annotation-xml></math></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "MathML mglyph inside mi returns to foreign MathML context",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><math><mi><mglyph><title><iframe src="https://evil.example"></iframe></title></mglyph></mi></math></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "mismatched </svg> inside HTML element under foreignObject must not pop outer svg",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><foreignObject><div></svg></div></foreignObject><title><iframe src="https://evil.example"></iframe></title></svg></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "uppercase hex entity in javascript URI must be decoded and rejected",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><a href="java&#X73;cript:alert(1)">x</a></body></html>`,
+        expected: /javascript:/i,
+      },
+      {
+        label: "unterminated HTML comment must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><!-- unterminated</body></html>`,
+        expected: /unterminated HTML comment/i,
+      },
     ];
 
     for (const tc of cases) {
@@ -325,10 +380,10 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
       ).rejects.toThrow(tc.expected);
     }
 
-    // Benign comments and prose mentioning javascript: / <iframe> / onload= must pass when manifest matches
+    // Benign comments, prose, noscript fallback, textarea, and inline SVG icons must pass when manifest matches
     const benignFx = await startFixture();
     const benignHtml = Buffer.from(
-      `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><!-- Avoid javascript: and <iframe> and onload= --><p>javascript: URL は使わないでください。</p><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+      `<!doctype html><html><head><title>times</title><link rel="stylesheet" href="/styles.css" /></head><body><!-- Avoid javascript: and <iframe> and onload= --><noscript><p>JavaScript required.</p></noscript><svg viewBox="0 0 24 24"><path d="M0 0" /></svg><textarea id="composer-input"></textarea><p>javascript: URL は使わないでください。</p><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
     );
     benignFx.originFiles.set("/", benignHtml);
     benignFx.ghManifest.files["/"] = sha256(benignHtml);
