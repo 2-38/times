@@ -291,6 +291,11 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><script href="https://evil.example/x.js"/></svg></body></html>`,
         expected: /foreign content/i,
       },
+      {
+        label: "unknown uppercase named entity in script src must not normalize",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets&SOL;app.deadbeef.js"></script></body></html>`,
+        expected: /unverified script src/i,
+      },
     ];
 
     for (const tc of cases) {
