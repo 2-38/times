@@ -651,6 +651,9 @@ function scanHtmlElements(html) {
       lastWasSlash = false;
 
       const attrStart = i;
+      if (i < len && html[i] === "=") {
+        i++;
+      }
       while (i < len) {
         const ch = html[i];
         if (isAsciiWhitespace(ch) || ch === "/" || ch === "=" || ch === ">") break;
@@ -755,6 +758,9 @@ function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
     }
 
     for (const attr of el.attrs) {
+      if (attr.name.startsWith("=")) {
+        throw new Error(`HTML integrity violation: malformed attribute name (${attr.name})`);
+      }
       if (/^on[a-z]+$/i.test(attr.name)) {
         throw new Error(`HTML integrity violation: inline event handler detected (${attr.name})`);
       }

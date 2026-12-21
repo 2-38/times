@@ -267,6 +267,11 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         expected: /inline event handler/i,
       },
       {
+        label: "standalone equals sign before inline event handler",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><img = onerror="alert(1)" src="/styles.css"><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /malformed attribute|inline event handler/i,
+      },
+      {
         label: "entity-encoded javascript URI",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><a href="java&#x73;cript&colon;alert(1)">x</a><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
         expected: /javascript:/i,
