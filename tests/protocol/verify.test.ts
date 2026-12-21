@@ -357,6 +357,31 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         expected: /iframe/i,
       },
       {
+        label: "ordinary SVG ancestor g closing an open SVG title must restore SVG context",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><g><title></g><title><script src="https://evil.example/x.js"></script></title></svg></body></html>`,
+        expected: /unverified script src/i,
+      },
+      {
+        label: "implied HTML p closure inside SVG foreignObject must not hide following SVG title iframe",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><foreignObject><p><div></div></foreignObject><title><iframe src="https://evil.example"></iframe></title></svg></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "unsupported foreign integration points fail closed even without obvious inner tags",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><foreignObject><p>hi</p></foreignObject></svg></body></html>`,
+        expected: /unsupported SVG HTML integration point/i,
+      },
+      {
+        label: "MathML foreign content fails closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><math><mi>x</mi></math></body></html>`,
+        expected: /unsupported foreign element <math>/i,
+      },
+      {
+        label: "unclosed SVG element fails closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><path d="M0 0" /></body></html>`,
+        expected: /unmatched closing tag|unclosed foreign element/i,
+      },
+      {
         label: "uppercase hex entity in javascript URI must be decoded and rejected",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><a href="java&#X73;cript:alert(1)">x</a></body></html>`,
         expected: /javascript:/i,

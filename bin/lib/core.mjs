@@ -572,12 +572,51 @@ function isForeignBreakoutStartTag(tagName, attrs) {
   return false;
 }
 
+const HTML_P_CLOSING_TAGS = new Set([
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "details",
+  "dialog",
+  "div",
+  "dl",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "hgroup",
+  "hr",
+  "main",
+  "menu",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "search",
+  "section",
+  "table",
+  "ul",
+]);
+
 function scanHtmlElements(html, options = {}) {
   const { strictNoscriptInner = false } = options;
   const elements = [];
   const len = html.length;
   let i = 0;
   const nsStack = [];
+  let unsupportedForeignReason = null;
+  const noteUnsupportedForeign = (reason) => {
+    if (!unsupportedForeignReason) unsupportedForeignReason = reason;
+  };
 
   const currentNs = () => (nsStack.length > 0 ? nsStack[nsStack.length - 1].ns : "html");
   const isForeignNs = (ns) => ns === "svg" || ns === "math";
@@ -639,6 +678,7 @@ function scanHtmlElements(html, options = {}) {
       const top = nsStack.length > 0 ? nsStack[nsStack.length - 1] : null;
       if (top) {
         if (isForeignNs(top.ns) && (endTagName === "br" || endTagName === "p")) {
+          noteUnsupportedForeign(`unsupported foreign breakout end tag </${endTagName}>`);
           while (nsStack.length > 0 && isForeignNs(nsStack[nsStack.length - 1].ns)) {
             nsStack.pop();
           }
@@ -651,12 +691,23 @@ function scanHtmlElements(html, options = {}) {
             }
           }
         } else {
+          let matchedIdx = -1;
           for (let k = nsStack.length - 1; k >= 0; k--) {
             if (nsStack[k].tag === endTagName) {
-              nsStack.length = k;
+              matchedIdx = k;
               break;
             }
             if (nsStack[k].ns === "html" && !nsStack[k].integrationPoint) break;
+          }
+          if (matchedIdx !== -1) {
+            if (matchedIdx < nsStack.length - 1) {
+              noteUnsupportedForeign(
+                `mismatched foreign closing tag </${endTagName}> while <${top.tag}> is open`,
+              );
+            }
+            nsStack.length = matchedIdx;
+          } else {
+            noteUnsupportedForeign(`unmatched closing tag </${endTagName}> inside foreign content`);
           }
         }
       }
@@ -768,6 +819,7 @@ function scanHtmlElements(html, options = {}) {
     }
 
     if (isForeignNs(currentNs()) && isForeignBreakoutStartTag(tagName, attrs)) {
+      noteUnsupportedForeign(`unsupported foreign breakout tag <${tagName}>`);
       while (nsStack.length > 0 && isForeignNs(nsStack[nsStack.length - 1].ns)) {
         nsStack.pop();
       }
@@ -776,6 +828,23 @@ function scanHtmlElements(html, options = {}) {
     const inForeign =
       isForeignNs(activeNs) ||
       (activeNs === "math-text" && (tagName === "mglyph" || tagName === "malignmark"));
+
+    if (!inForeign && tagName === "math") {
+      noteUnsupportedForeign("unsupported foreign element <math>");
+    }
+    if (inForeign && activeNs === "svg" && SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
+      noteUnsupportedForeign(`unsupported SVG HTML integration point <${tagName}>`);
+    }
+
+    if (!inForeign && nsStack.length > 0 && HTML_P_CLOSING_TAGS.has(tagName)) {
+      for (let k = nsStack.length - 1; k >= 0; k--) {
+        if (nsStack[k].ns !== "html" || nsStack[k].integrationPoint) break;
+        if (nsStack[k].tag === "p") {
+          nsStack.length = k;
+          break;
+        }
+      }
+    }
 
     let rawText = "";
     const unclosed = false;
@@ -828,8 +897,8 @@ function scanHtmlElements(html, options = {}) {
       } else if (activeNs === "svg") {
         if (SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
           nsStack.push({ tag: tagName, ns: "html", integrationPoint: true });
-        } else if (tagName === "svg") {
-          nsStack.push({ tag: "svg", ns: "svg", integrationPoint: false });
+        } else {
+          nsStack.push({ tag: tagName, ns: "svg", integrationPoint: false });
         }
       } else if (activeNs === "math") {
         if (MATHML_TEXT_INTEGRATION_TAGS.has(tagName)) {
@@ -839,9 +908,11 @@ function scanHtmlElements(html, options = {}) {
           const encodingVal = encodingAttr ? toAsciiLower(encodingAttr.value) : "";
           if (encodingVal === "text/html" || encodingVal === "application/xhtml+xml") {
             nsStack.push({ tag: "annotation-xml", ns: "html", integrationPoint: true });
+          } else {
+            nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
           }
-        } else if (tagName === "math") {
-          nsStack.push({ tag: "math", ns: "math", integrationPoint: false });
+        } else {
+          nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
         }
       } else if (activeNs === "math-text") {
         nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
@@ -851,7 +922,11 @@ function scanHtmlElements(html, options = {}) {
     elements.push({ tagName, attrs, rawText, unclosed, inForeign });
   }
 
-  return elements;
+  if (nsStack.length > 0) {
+    noteUnsupportedForeign(`unclosed foreign element <${nsStack[nsStack.length - 1].tag}>`);
+  }
+
+  return { elements, unsupportedForeignReason };
 }
 
 function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
@@ -976,8 +1051,11 @@ function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
   }
 
   for (const body of noscriptBodies) {
-    const innerElements = scanHtmlElements(body, { strictNoscriptInner: true });
-    auditHtmlElementList(innerElements, originUrl, allowedPaths, { allowScripts: false });
+    const inner = scanHtmlElements(body, { strictNoscriptInner: true });
+    auditHtmlElementList(inner.elements, originUrl, allowedPaths, { allowScripts: false });
+    if (inner.unsupportedForeignReason) {
+      throw new Error(`HTML integrity violation: ${inner.unsupportedForeignReason}`);
+    }
   }
 
   return scriptCount;
@@ -985,10 +1063,14 @@ function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
 
 function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
   const html = decoder.decode(htmlBytes);
-  const elements = scanHtmlElements(html);
+  const { elements, unsupportedForeignReason } = scanHtmlElements(html);
   const scriptCount = auditHtmlElementList(elements, originUrl, allowedPaths, {
     allowScripts: true,
   });
+
+  if (unsupportedForeignReason) {
+    throw new Error(`HTML integrity violation: ${unsupportedForeignReason}`);
+  }
 
   if (scriptCount === 0) {
     throw new Error("HTML integrity violation: expected app <script> tag not found");
