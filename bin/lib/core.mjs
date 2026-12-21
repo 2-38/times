@@ -334,6 +334,13 @@ export function stripImageMetadata(bytes) {
 /* Fail-Closed Build Manifest & GitHub Trust Anchor Verification       */
 /* ------------------------------------------------------------------ */
 
+const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+
 function isLoopbackOrigin(originUrl) {
   const host = originUrl.hostname;
   return (
@@ -369,7 +376,7 @@ function validateManifestShape(manifest, label) {
     throw new Error(`${label}: files map is empty`);
   }
   for (const [p, digest] of entries) {
-    if (!p.startsWith("/") || p.includes("..")) {
+    if (!p.startsWith("/") || p.includes("..") || p.includes("\\") || p.includes("?") || p.includes("#")) {
       throw new Error(`${label}: invalid file path ${p}`);
     }
     if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
@@ -391,55 +398,767 @@ function validateManifestShape(manifest, label) {
   return manifest;
 }
 
-function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
-  const html = decoder.decode(htmlBytes);
+const NAMED_HTML_ENTITIES = new Map([
+  ["amp", "&"],
+  ["AMP", "&"],
+  ["lt", "<"],
+  ["LT", "<"],
+  ["gt", ">"],
+  ["GT", ">"],
+  ["quot", '"'],
+  ["QUOT", '"'],
+  ["apos", "'"],
+  ["colon", ":"],
+  ["Tab", "\t"],
+  ["NewLine", "\n"],
+  ["sol", "/"],
+  ["bsol", "\\"],
+  ["nbsp", "\u00a0"],
+  ["semi", ";"],
+]);
 
-  if (/<iframe\b/i.test(html)) {
-    throw new Error("HTML integrity violation: unexpected <iframe> tag");
-  }
-  if (/\bjavascript:/i.test(html)) {
-    throw new Error("HTML integrity violation: javascript: URI detected");
-  }
-  if (/\son[a-z]+\s*=/i.test(html)) {
-    throw new Error("HTML integrity violation: inline event handler detected");
-  }
+const URI_ATTR_NAMES = new Set([
+  "href",
+  "src",
+  "action",
+  "formaction",
+  "xlink:href",
+  "data",
+  "poster",
+  "cite",
+  "background",
+  "longdesc",
+  "ping",
+  "usemap",
+  "codebase",
+  "dynsrc",
+  "lowsrc",
+  "srcdoc",
+  "to",
+  "from",
+  "by",
+]);
 
-  const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let scriptCount = 0;
-  let match;
-  while ((match = scriptRegex.exec(html)) !== null) {
-    scriptCount++;
-    const attrs = match[1];
-    const body = match[2];
-    if (body.trim().length > 0) {
-      throw new Error("HTML integrity violation: inline <script> body detected");
-    }
-    const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-    const src = srcMatch?.[1] ?? srcMatch?.[2];
-    if (!src) {
-      throw new Error("HTML integrity violation: <script> missing src attribute");
-    }
-    const resolved = new URL(src, originUrl);
-    if (resolved.origin !== originUrl.origin || !allowedPaths.has(resolved.pathname)) {
-      throw new Error(`HTML integrity violation: unverified script src ${src}`);
-    }
-  }
-  if (scriptCount === 0) {
-    throw new Error("HTML integrity violation: expected app <script> tag not found");
-  }
+const ALLOWED_SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "clippath",
+  "mask",
+  "pattern",
+  "lineargradient",
+  "radialgradient",
+  "stop",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+]);
 
-  const linkRegex = /<link\b([^>]*)>/gi;
-  while ((match = linkRegex.exec(html)) !== null) {
-    const attrs = match[1];
-    if (/\brel\s*=\s*(?:"stylesheet"|'stylesheet')/i.test(attrs)) {
-      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-      const href = hrefMatch?.[1] ?? hrefMatch?.[2];
-      if (!href) throw new Error("HTML integrity violation: stylesheet <link> missing href");
-      const resolved = new URL(href, originUrl);
-      if (resolved.origin !== originUrl.origin || !allowedPaths.has(resolved.pathname)) {
-        throw new Error(`HTML integrity violation: unverified stylesheet href ${href}`);
+function isAsciiWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function toAsciiLower(str) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : str[i];
+  }
+  return out;
+}
+
+function findAsciiCaseInsensitive(haystack, needleLower, fromIndex) {
+  const hLen = haystack.length;
+  const nLen = needleLower.length;
+  outer: for (let i = fromIndex; i <= hLen - nLen; i++) {
+    for (let j = 0; j < nLen; j++) {
+      let c = haystack.charCodeAt(i + j);
+      if (c >= 0x41 && c <= 0x5a) c += 32;
+      if (c !== needleLower.charCodeAt(j)) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function decodeHtmlEntities(input) {
+  if (!input.includes("&")) return input;
+  return input.replace(
+    /&(?:#[xX]([0-9a-fA-F]+);?|#([0-9]+);?|([a-zA-Z]+);)/g,
+    (match, hex, dec, named) => {
+      if (hex !== undefined || dec !== undefined) {
+        const cp = Number.parseInt(hex ?? dec, hex !== undefined ? 16 : 10);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          return "\uFFFD";
+        }
+        return String.fromCodePoint(cp);
+      }
+      if (named !== undefined) {
+        return NAMED_HTML_ENTITIES.get(named) ?? match;
+      }
+      return match;
+    },
+  );
+}
+
+function isJavaScriptUri(value) {
+  let normalized = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
+    if (normalized.length === 0 && code <= 0x20) continue;
+    normalized += value[i];
+  }
+  return toAsciiLower(normalized.slice(0, 11)) === "javascript:";
+}
+
+const HTML_RAW_OR_RCDATA_TAGS = new Set(["script", "style", "textarea", "title", "noscript"]);
+
+const UNSUPPORTED_RAW_TEXT_TAGS = new Set(["xmp", "noembed", "noframes", "plaintext", "listing"]);
+
+const UNSUPPORTED_STRUCTURAL_TAGS = new Set([
+  "frameset",
+  "frame",
+  "template",
+  "object",
+  "embed",
+  "applet",
+  "portal",
+]);
+
+const SELECT_ALLOWED_CHILD_TAGS = new Set(["option", "optgroup", "hr"]);
+
+const HTML_VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const SVG_HTML_INTEGRATION_TAGS = new Set(["foreignobject", "desc", "title"]);
+
+const MATHML_TEXT_INTEGRATION_TAGS = new Set(["mi", "mo", "mn", "ms", "mtext"]);
+
+const FOREIGN_BREAKOUT_TAGS = new Set([
+  "b",
+  "big",
+  "blockquote",
+  "body",
+  "br",
+  "center",
+  "code",
+  "dd",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "embed",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "hr",
+  "i",
+  "img",
+  "li",
+  "listing",
+  "menu",
+  "meta",
+  "nobr",
+  "ol",
+  "p",
+  "pre",
+  "ruby",
+  "s",
+  "small",
+  "span",
+  "strong",
+  "strike",
+  "sub",
+  "sup",
+  "table",
+  "tt",
+  "u",
+  "ul",
+  "var",
+]);
+
+function isForeignBreakoutStartTag(tagName, attrs) {
+  if (FOREIGN_BREAKOUT_TAGS.has(tagName)) return true;
+  if (tagName === "font") {
+    return attrs.some(
+      (attr) => attr.name === "color" || attr.name === "face" || attr.name === "size",
+    );
+  }
+  return false;
+}
+
+const HTML_P_CLOSING_TAGS = new Set([
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "details",
+  "dialog",
+  "div",
+  "dl",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "hgroup",
+  "hr",
+  "main",
+  "menu",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "search",
+  "section",
+  "table",
+  "ul",
+]);
+
+function scanHtmlElements(html, options = {}) {
+  const { strictNoscriptInner = false } = options;
+  const elements = [];
+  const len = html.length;
+  let i = 0;
+  const nsStack = [];
+  let inSelect = false;
+  let unsupportedForeignReason = null;
+  const noteUnsupportedForeign = (reason) => {
+    if (!unsupportedForeignReason) unsupportedForeignReason = reason;
+  };
+
+  const currentNs = () => (nsStack.length > 0 ? nsStack[nsStack.length - 1].ns : "html");
+  const isForeignNs = (ns) => ns === "svg" || ns === "math";
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    i = lt;
+
+    if (html.startsWith("<!--", i)) {
+      if (strictNoscriptInner) {
+        throw new Error("HTML integrity violation: comments are not allowed inside <noscript>");
+      }
+      if (html.startsWith("<!-->", i)) {
+        i += 5;
+        continue;
+      }
+      if (html.startsWith("<!--->", i)) {
+        i += 6;
+        continue;
+      }
+      const endStd = html.indexOf("-->", i + 4);
+      const endBang = html.indexOf("--!>", i + 4);
+      if (endStd === -1 && endBang === -1) {
+        throw new Error("HTML integrity violation: unterminated HTML comment detected");
+      }
+      if (endStd !== -1 && (endBang === -1 || endStd < endBang)) {
+        i = endStd + 3;
+      } else {
+        i = endBang + 4;
+      }
+      continue;
+    }
+
+    const next = html[i + 1] ?? "";
+    if (next === "/") {
+      const nameStartCh = html[i + 2] ?? "";
+      if (
+        !(
+          (nameStartCh >= "a" && nameStartCh <= "z") ||
+          (nameStartCh >= "A" && nameStartCh <= "Z")
+        )
+      ) {
+        throw new Error("HTML integrity violation: malformed end tag detected");
+      }
+      let endNameEnd = i + 3;
+      while (endNameEnd < len) {
+        const ch = html[endNameEnd];
+        if (isAsciiWhitespace(ch) || ch === "/" || ch === ">") break;
+        endNameEnd++;
+      }
+      const endTagName = toAsciiLower(html.slice(i + 2, endNameEnd));
+      let endPos = endNameEnd;
+      while (endPos < len && isAsciiWhitespace(html[endPos])) endPos++;
+      if (endPos >= len || html[endPos] !== ">") {
+        throw new Error(`HTML integrity violation: malformed end tag </${endTagName}>`);
+      }
+
+      if (inSelect) {
+        if (endTagName === "select") {
+          inSelect = false;
+        } else if (!SELECT_ALLOWED_CHILD_TAGS.has(endTagName)) {
+          throw new Error(
+            `HTML integrity violation: unsupported end tag </${endTagName}> inside <select>`,
+          );
+        }
+      }
+
+      const top = nsStack.length > 0 ? nsStack[nsStack.length - 1] : null;
+      if (top) {
+        if (isForeignNs(top.ns) && (endTagName === "br" || endTagName === "p")) {
+          noteUnsupportedForeign(`unsupported foreign breakout end tag </${endTagName}>`);
+          while (nsStack.length > 0 && isForeignNs(nsStack[nsStack.length - 1].ns)) {
+            nsStack.pop();
+          }
+        } else if (top.ns === "html" && !top.integrationPoint) {
+          for (let k = nsStack.length - 1; k >= 0; k--) {
+            if (nsStack[k].ns !== "html" || nsStack[k].integrationPoint) break;
+            if (nsStack[k].tag === endTagName) {
+              nsStack.length = k;
+              break;
+            }
+          }
+        } else {
+          let matchedIdx = -1;
+          for (let k = nsStack.length - 1; k >= 0; k--) {
+            if (nsStack[k].tag === endTagName) {
+              matchedIdx = k;
+              break;
+            }
+            if (nsStack[k].ns === "html" && !nsStack[k].integrationPoint) break;
+          }
+          if (matchedIdx !== -1) {
+            if (matchedIdx < nsStack.length - 1) {
+              noteUnsupportedForeign(
+                `mismatched foreign closing tag </${endTagName}> while <${top.tag}> is open`,
+              );
+            }
+            nsStack.length = matchedIdx;
+          } else {
+            noteUnsupportedForeign(`unmatched closing tag </${endTagName}> inside foreign content`);
+          }
+        }
+      }
+      i = endPos + 1;
+      continue;
+    }
+
+    if (next === "!") {
+      if (!strictNoscriptInner && toAsciiLower(html.slice(i, i + 9)) === "<!doctype") {
+        let p = i + 9;
+        const wsStart = p;
+        while (p < len && isAsciiWhitespace(html[p])) p++;
+        if (p > wsStart && toAsciiLower(html.slice(p, p + 4)) === "html") {
+          p += 4;
+          while (p < len && isAsciiWhitespace(html[p])) p++;
+          if (p < len && html[p] === ">") {
+            i = p + 1;
+            continue;
+          }
+        }
+      }
+      throw new Error("HTML integrity violation: unsupported HTML declaration detected");
+    }
+
+    if (next === "?") {
+      throw new Error("HTML integrity violation: unsupported HTML processing instruction detected");
+    }
+
+    if (!((next >= "a" && next <= "z") || (next >= "A" && next <= "Z"))) {
+      i += 1;
+      continue;
+    }
+
+    let nameEnd = i + 2;
+    while (nameEnd < len) {
+      const ch = html[nameEnd];
+      if (isAsciiWhitespace(ch) || ch === "/" || ch === ">") break;
+      nameEnd++;
+    }
+    const tagName = toAsciiLower(html.slice(i + 1, nameEnd));
+    i = nameEnd;
+
+    const attrs = [];
+    let closedTag = false;
+    let selfClosing = false;
+    while (i < len) {
+      while (i < len && isAsciiWhitespace(html[i])) {
+        i++;
+      }
+      if (i >= len) break;
+      if (html[i] === ">") {
+        closedTag = true;
+        i++;
+        break;
+      }
+      if (html[i] === "/") {
+        if (html[i + 1] === ">") {
+          selfClosing = true;
+          closedTag = true;
+          i += 2;
+          break;
+        }
+        i++;
+        continue;
+      }
+
+      const attrStart = i;
+      if (i < len && html[i] === "=") {
+        i++;
+      }
+      while (i < len) {
+        const ch = html[i];
+        if (isAsciiWhitespace(ch) || ch === "/" || ch === "=" || ch === ">") break;
+        i++;
+      }
+      const attrName = toAsciiLower(html.slice(attrStart, i));
+      while (i < len && isAsciiWhitespace(html[i])) i++;
+
+      let rawValue = "";
+      if (i < len && html[i] === "=") {
+        i++;
+        while (i < len && isAsciiWhitespace(html[i])) i++;
+        if (i < len && (html[i] === '"' || html[i] === "'")) {
+          const quote = html[i++];
+          const valStart = i;
+          const quoteEnd = html.indexOf(quote, valStart);
+          if (quoteEnd === -1) {
+            rawValue = html.slice(valStart);
+            i = len;
+          } else {
+            rawValue = html.slice(valStart, quoteEnd);
+            i = quoteEnd + 1;
+          }
+        } else {
+          const valStart = i;
+          while (i < len && !isAsciiWhitespace(html[i]) && html[i] !== ">") {
+            i++;
+          }
+          rawValue = html.slice(valStart, i);
+        }
+      }
+      if (attrName) {
+        attrs.push({ name: attrName, value: decodeHtmlEntities(rawValue) });
       }
     }
+
+    if (!closedTag) {
+      throw new Error(`HTML integrity violation: unclosed <${tagName}> tag`);
+    }
+
+    if (UNSUPPORTED_STRUCTURAL_TAGS.has(tagName)) {
+      throw new Error(`HTML integrity violation: unsupported <${tagName}> element`);
+    }
+
+    if (inSelect && !SELECT_ALLOWED_CHILD_TAGS.has(tagName)) {
+      throw new Error(`HTML integrity violation: unsupported <${tagName}> inside <select>`);
+    }
+
+    if (isForeignNs(currentNs()) && isForeignBreakoutStartTag(tagName, attrs)) {
+      noteUnsupportedForeign(`unsupported foreign breakout tag <${tagName}>`);
+      while (nsStack.length > 0 && isForeignNs(nsStack[nsStack.length - 1].ns)) {
+        nsStack.pop();
+      }
+    }
+    const activeNs = currentNs();
+    const inForeign =
+      isForeignNs(activeNs) ||
+      (activeNs === "math-text" && (tagName === "mglyph" || tagName === "malignmark"));
+
+    if (!inForeign && tagName === "math") {
+      noteUnsupportedForeign("unsupported foreign element <math>");
+    }
+    if (inForeign && activeNs === "svg") {
+      if (SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
+        noteUnsupportedForeign(`unsupported SVG HTML integration point <${tagName}>`);
+      } else if (!ALLOWED_SVG_TAGS.has(tagName)) {
+        noteUnsupportedForeign(`unsupported SVG element <${tagName}>`);
+      }
+    }
+
+    if (!inForeign && nsStack.length > 0 && HTML_P_CLOSING_TAGS.has(tagName)) {
+      for (let k = nsStack.length - 1; k >= 0; k--) {
+        if (nsStack[k].ns !== "html" || nsStack[k].integrationPoint) break;
+        if (nsStack[k].tag === "p") {
+          nsStack.length = k;
+          break;
+        }
+      }
+    }
+
+    if (!inForeign && tagName === "select") {
+      if (strictNoscriptInner) {
+        throw new Error("HTML integrity violation: unsupported <select> inside <noscript>");
+      }
+      inSelect = true;
+    }
+
+    let rawText = "";
+    const unclosed = false;
+    if (!inForeign && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
+      if (strictNoscriptInner) {
+        throw new Error(`HTML integrity violation: unsupported <${tagName}> inside <noscript>`);
+      }
+      const bodyStart = i;
+      const closeNeedle = `</${tagName}`;
+      let searchFrom = bodyStart;
+      let closeIdx = -1;
+      let closeTagEnd = -1;
+      while (searchFrom < len) {
+        const found = findAsciiCaseInsensitive(html, closeNeedle, searchFrom);
+        if (found === -1) break;
+        const afterName = found + closeNeedle.length;
+        const boundary = html[afterName] ?? "";
+        if (
+          afterName === len ||
+          isAsciiWhitespace(boundary) ||
+          boundary === "/" ||
+          boundary === ">"
+        ) {
+          let closePos = afterName;
+          while (closePos < len && isAsciiWhitespace(html[closePos])) closePos++;
+          if (closePos >= len || html[closePos] !== ">") {
+            throw new Error(`HTML integrity violation: malformed closing tag for <${tagName}>`);
+          }
+          closeIdx = found;
+          closeTagEnd = closePos + 1;
+          break;
+        }
+        searchFrom = afterName;
+      }
+      if (closeIdx === -1) {
+        throw new Error(`HTML integrity violation: unclosed <${tagName}> tag`);
+      }
+      rawText = html.slice(bodyStart, closeIdx);
+      i = closeTagEnd;
+    } else if (!selfClosing) {
+      if (!inForeign) {
+        if (tagName === "svg" || tagName === "math") {
+          if (strictNoscriptInner) {
+            throw new Error(`HTML integrity violation: unsupported <${tagName}> inside <noscript>`);
+          }
+          nsStack.push({ tag: tagName, ns: tagName, integrationPoint: false });
+        } else if (nsStack.length > 0 && !HTML_VOID_TAGS.has(tagName)) {
+          nsStack.push({ tag: tagName, ns: "html", integrationPoint: false });
+        }
+      } else if (activeNs === "svg") {
+        if (SVG_HTML_INTEGRATION_TAGS.has(tagName)) {
+          nsStack.push({ tag: tagName, ns: "html", integrationPoint: true });
+        } else {
+          nsStack.push({ tag: tagName, ns: "svg", integrationPoint: false });
+        }
+      } else if (activeNs === "math") {
+        if (MATHML_TEXT_INTEGRATION_TAGS.has(tagName)) {
+          nsStack.push({ tag: tagName, ns: "math-text", integrationPoint: true });
+        } else if (tagName === "annotation-xml") {
+          const encodingAttr = attrs.find((attr) => attr.name === "encoding");
+          const encodingVal = encodingAttr ? toAsciiLower(encodingAttr.value) : "";
+          if (encodingVal === "text/html" || encodingVal === "application/xhtml+xml") {
+            nsStack.push({ tag: "annotation-xml", ns: "html", integrationPoint: true });
+          } else {
+            nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
+          }
+        } else {
+          nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
+        }
+      } else if (activeNs === "math-text") {
+        nsStack.push({ tag: tagName, ns: "math", integrationPoint: false });
+      }
+    }
+
+    elements.push({ tagName, attrs, rawText, unclosed, inForeign });
+  }
+
+  if (inSelect) {
+    throw new Error("HTML integrity violation: unclosed <select> tag");
+  }
+
+  if (nsStack.length > 0) {
+    noteUnsupportedForeign(`unclosed foreign element <${nsStack[nsStack.length - 1].tag}>`);
+  }
+
+  return { elements, unsupportedForeignReason };
+}
+
+function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
+  const { allowScripts = true } = options;
+  let scriptCount = 0;
+  const noscriptBodies = [];
+
+  for (const el of elements) {
+    if (el.tagName === "iframe") {
+      throw new Error("HTML integrity violation: unexpected <iframe> tag");
+    }
+    if (el.tagName === "base") {
+      throw new Error("HTML integrity violation: unexpected <base> tag");
+    }
+    if (UNSUPPORTED_RAW_TEXT_TAGS.has(el.tagName)) {
+      throw new Error(`HTML integrity violation: unsupported raw-text element <${el.tagName}>`);
+    }
+
+    for (const attr of el.attrs) {
+      if (attr.name.startsWith("=")) {
+        throw new Error(`HTML integrity violation: malformed attribute name (${attr.name})`);
+      }
+      if (/^on[a-z]+$/i.test(attr.name)) {
+        throw new Error(`HTML integrity violation: inline event handler detected (${attr.name})`);
+      }
+      if (URI_ATTR_NAMES.has(attr.name) && isJavaScriptUri(attr.value)) {
+        throw new Error(`HTML integrity violation: javascript: URI detected in ${attr.name}`);
+      }
+      if (
+        attr.name === "values" &&
+        attr.value.split(";").some((entry) => isJavaScriptUri(entry))
+      ) {
+        throw new Error("HTML integrity violation: javascript: URI detected in values");
+      }
+      if (
+        (attr.name === "srcset" || attr.name === "imagesrcset") &&
+        attr.value.split(",").some((entry) => isJavaScriptUri(entry))
+      ) {
+        throw new Error(`HTML integrity violation: javascript: URI detected in ${attr.name}`);
+      }
+    }
+
+    if (el.tagName === "meta") {
+      const isRefresh = el.attrs.some(
+        (attr) => attr.name === "http-equiv" && toAsciiLower(attr.value.trim()) === "refresh",
+      );
+      if (isRefresh) {
+        for (const attr of el.attrs) {
+          if (attr.name !== "content") continue;
+          const urlMatch =
+            /^[\t\n\f\r ]*[0-9]+(?:\.[0-9]*)?[\t\n\f\r ]*(?:[;,][\t\n\f\r ]*|[\t\n\f\r ]+)(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)"|'([^']*)'|(.*))$/is.exec(
+              attr.value,
+            );
+          const refreshTarget = urlMatch?.[1] ?? urlMatch?.[2] ?? urlMatch?.[3] ?? "";
+          if (refreshTarget && isJavaScriptUri(refreshTarget)) {
+            throw new Error("HTML integrity violation: javascript: URI detected in meta refresh");
+          }
+        }
+      }
+    }
+
+    if (el.tagName === "noscript" && !el.inForeign) {
+      noscriptBodies.push(el.rawText);
+    }
+
+    if (el.tagName === "script") {
+      if (!allowScripts) {
+        throw new Error("HTML integrity violation: unexpected <script> inside <noscript>");
+      }
+      if (el.inForeign) {
+        throw new Error("HTML integrity violation: unexpected <script> inside foreign content");
+      }
+      scriptCount++;
+      if (el.unclosed) {
+        throw new Error("HTML integrity violation: unclosed <script> tag");
+      }
+      if (el.rawText.trim().length > 0) {
+        throw new Error("HTML integrity violation: inline <script> body detected");
+      }
+      if (el.attrs.some((attr) => attr.name === "href" || attr.name === "xlink:href")) {
+        throw new Error("HTML integrity violation: unexpected href attribute on <script>");
+      }
+      const srcAttrs = el.attrs.filter((attr) => attr.name === "src");
+      if (srcAttrs.length === 0) {
+        throw new Error("HTML integrity violation: <script> missing src attribute");
+      }
+      for (const attr of srcAttrs) {
+        const src = attr.value;
+        if (!src) {
+          throw new Error("HTML integrity violation: <script> missing src attribute");
+        }
+        const resolved = new URL(src, originUrl);
+        if (
+          resolved.origin !== originUrl.origin ||
+          resolved.search !== "" ||
+          resolved.hash !== "" ||
+          !allowedPaths.has(resolved.pathname)
+        ) {
+          throw new Error(`HTML integrity violation: unverified script src ${src}`);
+        }
+      }
+    }
+
+    if (el.tagName === "link") {
+      const relTokens = el.attrs
+        .filter((attr) => attr.name === "rel")
+        .flatMap((attr) =>
+          toAsciiLower(attr.value)
+            .split(/[\t\n\f\r ]+/)
+            .filter(Boolean),
+        );
+      if (relTokens.includes("stylesheet") || relTokens.includes("modulepreload")) {
+        const hrefAttrs = el.attrs.filter((attr) => attr.name === "href");
+        if (hrefAttrs.length === 0) {
+          throw new Error("HTML integrity violation: stylesheet/modulepreload <link> missing href");
+        }
+        for (const attr of hrefAttrs) {
+          const href = attr.value;
+          if (!href) {
+            throw new Error("HTML integrity violation: stylesheet/modulepreload <link> missing href");
+          }
+          const resolved = new URL(href, originUrl);
+          if (
+            resolved.origin !== originUrl.origin ||
+            resolved.search !== "" ||
+            resolved.hash !== "" ||
+            !allowedPaths.has(resolved.pathname)
+          ) {
+            throw new Error(`HTML integrity violation: unverified link href ${href}`);
+          }
+        }
+      }
+    }
+  }
+
+  for (const body of noscriptBodies) {
+    const inner = scanHtmlElements(body, { strictNoscriptInner: true });
+    auditHtmlElementList(inner.elements, originUrl, allowedPaths, { allowScripts: false });
+    if (inner.unsupportedForeignReason) {
+      throw new Error(`HTML integrity violation: ${inner.unsupportedForeignReason}`);
+    }
+  }
+
+  return scriptCount;
+}
+
+function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
+  const html = decoder.decode(htmlBytes);
+  const { elements, unsupportedForeignReason } = scanHtmlElements(html);
+  const scriptCount = auditHtmlElementList(elements, originUrl, allowedPaths, {
+    allowScripts: true,
+  });
+
+  if (unsupportedForeignReason) {
+    throw new Error(`HTML integrity violation: ${unsupportedForeignReason}`);
+  }
+
+  if (scriptCount === 0) {
+    throw new Error("HTML integrity violation: expected app <script> tag not found");
   }
 }
 
@@ -459,13 +1178,23 @@ async function fetchRawBytes(url, headers = {}) {
 
 async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
   const base = githubApiBase.replace(/\/+$/, "");
+  const apiBaseUrl = new URL(base);
+  if (apiBaseUrl.username || apiBaseUrl.password) {
+    throw new Error("GitHub API base URL must not include embedded credentials. Failing closed.");
+  }
+  const isLocalGithubApi = isLoopbackOrigin(apiBaseUrl);
+  if (apiBaseUrl.protocol !== "https:" && !isLocalGithubApi) {
+    throw new Error(
+      `Remote GitHub API base must use https:// (got ${apiBaseUrl.protocol}). Failing closed.`,
+    );
+  }
   const tag = `build-${commit}`;
   const releaseUrl = `${base}/repos/${REPOSITORY}/releases/tags/${encodeURIComponent(tag)}`;
   const ghHeaders = {
     accept: "application/vnd.github+json",
     "user-agent": "times-cli/0.2.0",
   };
-  if (process.env.GITHUB_TOKEN) {
+  if (process.env.GITHUB_TOKEN && apiBaseUrl.protocol === "https:") {
     ghHeaders.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
 
@@ -481,8 +1210,16 @@ async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
     );
   }
   const release = await releaseRes.json();
+  if (!release || release.draft === true) {
+    throw new Error(`GitHub trust anchor release ${tag} is invalid or draft. Failing closed.`);
+  }
   if (release.tag_name !== tag) {
     throw new Error(`GitHub release tag mismatch: expected ${tag}, got ${release.tag_name}`);
+  }
+  if (release.target_commitish !== commit) {
+    throw new Error(
+      `GitHub release ${tag} target_commitish mismatch: expected ${commit}, got ${String(release.target_commitish)}`,
+    );
   }
 
   const assets = Array.isArray(release.assets) ? release.assets : [];
@@ -495,19 +1232,76 @@ async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
   if (typeof assetUrl !== "string" || !assetUrl) {
     throw new Error("GitHub manifest asset missing download URL");
   }
-  const assetRes = await fetch(assetUrl, {
-    method: "GET",
-    redirect: "follow",
-    cache: "no-store",
-    headers: {
-      accept: "application/octet-stream",
-      "user-agent": "times-cli/0.2.0",
-      ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!assetRes.ok) {
-    throw new Error(`Failed to download GitHub manifest asset (HTTP ${assetRes.status})`);
+  const isTrustedAssetUrl = (u) => {
+    if (u.username || u.password) return false;
+    return (
+      (u.protocol === "https:" && ALLOWED_GITHUB_ASSET_HOSTS.has(u.hostname)) ||
+      (isLocalGithubApi && isLoopbackOrigin(u))
+    );
+  };
+  let currentAssetUrl = new URL(assetUrl);
+  if (!isTrustedAssetUrl(currentAssetUrl)) {
+    throw new Error(`Untrusted GitHub asset host: ${currentAssetUrl.hostname}. Failing closed.`);
+  }
+
+  let assetHeaders = {
+    accept: "application/octet-stream",
+    "user-agent": "times-cli/0.2.0",
+  };
+  if (
+    process.env.GITHUB_TOKEN &&
+    currentAssetUrl.protocol === "https:" &&
+    currentAssetUrl.origin === apiBaseUrl.origin
+  ) {
+    assetHeaders.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+
+  const maxAssetRedirects = 5;
+  let assetRes = null;
+  for (let hop = 0; hop <= maxAssetRedirects; hop++) {
+    assetRes = await fetch(currentAssetUrl.toString(), {
+      method: "GET",
+      redirect: "manual",
+      cache: "no-store",
+      headers: assetHeaders,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (
+      assetRes.status === 301 ||
+      assetRes.status === 302 ||
+      assetRes.status === 303 ||
+      assetRes.status === 307 ||
+      assetRes.status === 308
+    ) {
+      const location = assetRes.headers.get("location");
+      await assetRes.body?.cancel();
+      if (!location) {
+        throw new Error(
+          `GitHub asset redirect missing Location header (HTTP ${assetRes.status}). Failing closed.`,
+        );
+      }
+      if (hop === maxAssetRedirects) {
+        throw new Error("Too many redirects fetching GitHub manifest asset. Failing closed.");
+      }
+      const nextUrl = new URL(location, currentAssetUrl);
+      if (!isTrustedAssetUrl(nextUrl)) {
+        throw new Error(
+          `Untrusted redirected GitHub asset host: ${nextUrl.hostname} (${nextUrl.protocol}). Failing closed.`,
+        );
+      }
+      if (nextUrl.origin !== currentAssetUrl.origin && "authorization" in assetHeaders) {
+        const { authorization: _omitted, ...rest } = assetHeaders;
+        assetHeaders = rest;
+      }
+      currentAssetUrl = nextUrl;
+      continue;
+    }
+    break;
+  }
+  if (!assetRes || !assetRes.ok) {
+    throw new Error(
+      `Failed to download GitHub manifest asset (HTTP ${assetRes?.status ?? "unknown"})`,
+    );
   }
   const raw = await assetRes.text();
   return {
@@ -526,6 +1320,9 @@ export async function verifyDeployment(options = {}) {
     originUrl = new URL(originStr);
   } catch {
     throw new Error(`invalid origin URL: ${originStr}`);
+  }
+  if (originUrl.username || originUrl.password) {
+    throw new Error("origin URL must not contain embedded credentials");
   }
   const loopback = isLoopbackOrigin(originUrl);
   if (!loopback && originUrl.protocol !== "https:") {
