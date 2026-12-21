@@ -490,12 +490,82 @@ function isJavaScriptUri(value) {
   return normalized.slice(0, 11).toLowerCase() === "javascript:";
 }
 
+const HTML_RAW_OR_RCDATA_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+  "noembed",
+  "noframes",
+]);
+
+const FOREIGN_HTML_INTEGRATION_TAGS = new Set([
+  "foreignobject",
+  "desc",
+  "title",
+  "annotation-xml",
+  "mi",
+  "mo",
+  "mn",
+  "ms",
+  "mtext",
+]);
+
+const FOREIGN_BREAKOUT_TAGS = new Set([
+  "b",
+  "big",
+  "blockquote",
+  "body",
+  "br",
+  "center",
+  "code",
+  "dd",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "embed",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "hr",
+  "i",
+  "img",
+  "li",
+  "listing",
+  "menu",
+  "meta",
+  "nobr",
+  "ol",
+  "p",
+  "pre",
+  "ruby",
+  "s",
+  "small",
+  "span",
+  "strong",
+  "strike",
+  "sub",
+  "sup",
+  "table",
+  "tt",
+  "u",
+  "ul",
+  "var",
+]);
+
 function scanHtmlElements(html) {
   const elements = [];
   const len = html.length;
   let i = 0;
-  let foreignDepth = 0;
-  let rcdataDepth = 0;
+  const nsStack = [];
+
+  const isForeignContext = () => nsStack.length > 0 && nsStack[nsStack.length - 1].ns === "foreign";
 
   while (i < len) {
     const lt = html.indexOf("<", i);
@@ -531,13 +601,11 @@ function scanHtmlElements(html) {
         endNameEnd++;
       }
       const endTagName = toAsciiLower(html.slice(i + 2, endNameEnd));
-      if (endTagName === "svg" || endTagName === "math") {
-        if (foreignDepth > 0) foreignDepth--;
-      } else if (
-        foreignDepth === 0 &&
-        (endTagName === "textarea" || endTagName === "title" || endTagName === "xmp")
-      ) {
-        if (rcdataDepth > 0) rcdataDepth--;
+      for (let k = nsStack.length - 1; k >= 0; k--) {
+        if (nsStack[k].tag === endTagName) {
+          nsStack.length = k;
+          break;
+        }
       }
       const gt = html.indexOf(">", endNameEnd);
       if (gt === -1) break;
@@ -620,20 +688,23 @@ function scanHtmlElements(html) {
     }
 
     const selfClosing = closedTag && lastWasSlash;
-    const inForeign = foreignDepth > 0;
-    const inRcdata = rcdataDepth > 0;
+    if (isForeignContext() && FOREIGN_BREAKOUT_TAGS.has(tagName)) {
+      while (isForeignContext()) nsStack.pop();
+    }
+    const inForeign = isForeignContext();
 
     let rawText = "";
     let unclosed = !closedTag;
-    if (closedTag && tagName === "script" && !inForeign) {
+    if (closedTag && !inForeign && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
       const bodyStart = i;
+      const closeNeedle = `</${tagName}`;
       let searchFrom = bodyStart;
       let closeIdx = -1;
       let closeTagEnd = -1;
       while (searchFrom < len) {
-        const found = findAsciiCaseInsensitive(html, "</script", searchFrom);
+        const found = findAsciiCaseInsensitive(html, closeNeedle, searchFrom);
         if (found === -1) break;
-        const afterName = found + 8;
+        const afterName = found + closeNeedle.length;
         const boundary = html[afterName] ?? "";
         if (
           afterName === len ||
@@ -658,16 +729,13 @@ function scanHtmlElements(html) {
       }
     } else if (closedTag && !selfClosing) {
       if (tagName === "svg" || tagName === "math") {
-        foreignDepth++;
-      } else if (
-        foreignDepth === 0 &&
-        (tagName === "textarea" || tagName === "title" || tagName === "xmp")
-      ) {
-        rcdataDepth++;
+        nsStack.push({ tag: tagName, ns: "foreign" });
+      } else if (inForeign && FOREIGN_HTML_INTEGRATION_TAGS.has(tagName)) {
+        nsStack.push({ tag: tagName, ns: "html" });
       }
     }
 
-    elements.push({ tagName, attrs, rawText, unclosed, inForeign, inRcdata });
+    elements.push({ tagName, attrs, rawText, unclosed, inForeign });
   }
 
   return elements;
@@ -715,9 +783,7 @@ function inspectHtmlIntegrity(htmlBytes, originUrl, allowedPaths) {
       if (el.inForeign) {
         throw new Error("HTML integrity violation: unexpected <script> inside foreign content");
       }
-      if (!el.inRcdata) {
-        scriptCount++;
-      }
+      scriptCount++;
       if (el.unclosed) {
         throw new Error("HTML integrity violation: unclosed <script> tag");
       }
