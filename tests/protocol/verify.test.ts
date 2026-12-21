@@ -217,19 +217,57 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
     ).rejects.toThrow(/untrusted.*asset host/i);
   });
 
-  it("fails closed on unquoted stylesheet links, multi-token rel lists, and unverified modulepreload links", async () => {
+  it("fails closed on unquoted/entity-encoded/data-prefixed links, unsafe attributes, and commented scripts while allowing benign prose", async () => {
     const cases = [
       {
         label: "unquoted stylesheet link",
         html: `<!doctype html><html><head><link rel=stylesheet href=https://evil.example/x.css></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
       },
       {
         label: "multi-token alternate stylesheet",
         html: `<!doctype html><html><head><link rel="alternate stylesheet" href="https://evil.example/x.css"></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
+      },
+      {
+        label: "data-rel preceding real rel=stylesheet",
+        html: `<!doctype html><html><head><link data-rel="icon" rel="stylesheet" href="https://evil.example/x.css"></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
+      },
+      {
+        label: "data-href preceding real unverified href",
+        html: `<!doctype html><html><head><link rel="stylesheet" data-href="/styles.css" href="https://evil.example/x.css"></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
+      },
+      {
+        label: "entity-encoded stylesheet rel",
+        html: `<!doctype html><html><head><link rel="style&#115;heet" href="https://evil.example/x.css"></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
       },
       {
         label: "unverified modulepreload link",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /><link rel="modulepreload" href="https://evil.example/evil.js" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /unverified link href/i,
+      },
+      {
+        label: "data-src preceding real unverified script src",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" data-src="/assets/app.deadbeef.js" src="https://evil.example/evil.js"></script></body></html>`,
+        expected: /unverified script src/i,
+      },
+      {
+        label: "slash-delimited inline event handler",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><svg/onload=alert(1)><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /inline event handler/i,
+      },
+      {
+        label: "entity-encoded javascript URI",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><a href="java&#x73;cript&colon;alert(1)">x</a><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /javascript:/i,
+      },
+      {
+        label: "commented-out only script tag",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><!-- <script type="module" src="/assets/app.deadbeef.js"></script> --></body></html>`,
+        expected: /script.*not found/i,
       },
     ];
 
@@ -242,7 +280,24 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
       await expect(
         verifyDeployment({ origin: fx.originUrl, githubApiBase: fx.githubApiUrl }),
         tc.label,
-      ).rejects.toThrow(/unverified link href/i);
+      ).rejects.toThrow(tc.expected);
     }
+
+    // Benign comments and prose mentioning javascript: / <iframe> / onload= must pass when manifest matches
+    const benignFx = await startFixture();
+    const benignHtml = Buffer.from(
+      `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><!-- Avoid javascript: and <iframe> and onload= --><p>javascript: URL は使わないでください。</p><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+    );
+    benignFx.originFiles.set("/", benignHtml);
+    benignFx.ghManifest.files["/"] = sha256(benignHtml);
+    benignFx.originFiles.set(
+      "/.well-known/build-manifest.json",
+      Buffer.from(JSON.stringify(benignFx.ghManifest)),
+    );
+    const benignRes = await verifyDeployment({
+      origin: benignFx.originUrl,
+      githubApiBase: benignFx.githubApiUrl,
+    });
+    expect(benignRes.verified).toBe(true);
   });
 });
