@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyDeployment } from "../../bin/times.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -27,6 +27,7 @@ interface FixtureServers {
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     if (fn) await fn();
@@ -39,6 +40,7 @@ async function startFixture(options?: {
   targetCommitish?: string;
   assetUrlOverride?: string;
   assetRedirectTo?: string;
+  onFinalAssetRequest?: () => void;
 }): Promise<FixtureServers> {
   const html = `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`;
   const appJs = `console.log("times");`;
@@ -119,6 +121,12 @@ async function startFixture(options?: {
         res.end();
         return;
       }
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(JSON.stringify(ghManifest));
+      return;
+    }
+    if (pathname === "/assets/final-manifest.json") {
+      options?.onFinalAssetRequest?.();
       res.writeHead(200, { "content-type": "application/octet-stream" });
       res.end(JSON.stringify(ghManifest));
       return;
@@ -250,6 +258,165 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         githubApiBase: loopRedirectFx.githubApiUrl,
       }),
     ).rejects.toThrow(/too many redirects/i);
+  });
+
+  it("blocks trusted -> untrusted -> trusted asset redirects with 0 outbound requests to the untrusted hop", async () => {
+    let finalHits = 0;
+    const fx = await startFixture({
+      assetRedirectTo: "https://untrusted.example/bounce",
+      onFinalAssetRequest: () => {
+        finalHits += 1;
+      },
+    });
+
+    const realFetch = globalThis.fetch;
+    let initialAssetHits = 0;
+    let untrustedHits = 0;
+    const observedAssetRedirectModes: Array<RequestRedirect | undefined> = [];
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${fx.githubApiUrl}/assets/build-manifest.json`) {
+        initialAssetHits += 1;
+        observedAssetRedirectModes.push(init?.redirect);
+      }
+      if (new URL(url).hostname === "untrusted.example") {
+        untrustedHits += 1;
+        return new Response(null, {
+          status: 302,
+          headers: { location: `${fx.githubApiUrl}/assets/final-manifest.json` },
+        });
+      }
+      return realFetch(input, init);
+    });
+
+    try {
+      await expect(
+        verifyDeployment({
+          origin: fx.originUrl,
+          githubApiBase: fx.githubApiUrl,
+        }),
+      ).rejects.toThrow(/untrusted redirected GitHub asset host/i);
+
+      expect(initialAssetHits).toBe(1);
+      expect(observedAssetRedirectModes).toEqual(["manual"]);
+      expect(untrustedHits).toBe(0);
+      expect(finalHits).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("allows legitimate trusted asset redirects under redirect: manual and strips Authorization across trusted origins", async () => {
+    let finalHits = 0;
+    const sameOriginFx = await startFixture({
+      assetRedirectTo: "/assets/final-manifest.json",
+      onFinalAssetRequest: () => {
+        finalHits += 1;
+      },
+    });
+
+    const realFetch = globalThis.fetch;
+    const sameOriginRedirectModes: Array<RequestRedirect | undefined> = [];
+    const sameOriginSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        url === `${sameOriginFx.githubApiUrl}/assets/build-manifest.json` ||
+        url === `${sameOriginFx.githubApiUrl}/assets/final-manifest.json`
+      ) {
+        sameOriginRedirectModes.push(init?.redirect);
+      }
+      return realFetch(input, init);
+    });
+
+    try {
+      const sameOriginRes = await verifyDeployment({
+        origin: sameOriginFx.originUrl,
+        githubApiBase: sameOriginFx.githubApiUrl,
+      });
+      expect(sameOriginRes.verified).toBe(true);
+      expect(sameOriginRes.commit).toBe(COMMIT);
+      expect(sameOriginRes.filesChecked).toBe(7);
+      expect(finalHits).toBe(1);
+      expect(sameOriginRedirectModes).toEqual(["manual", "manual"]);
+    } finally {
+      sameOriginSpy.mockRestore();
+    }
+
+    const crossOriginFx = await startFixture();
+    const prevGitHubToken = process.env.GITHUB_TOKEN;
+
+    const releaseUrl = `https://api.github.com/repos/kandotrun/times/releases/tags/build-${COMMIT}`;
+    const initialAssetUrl = "https://api.github.com/repos/kandotrun/times/releases/assets/123";
+    const finalAssetUrl = "https://objects.githubusercontent.com/assets/final-manifest.json";
+
+    let releaseAuth: string | null = null;
+    let initialAssetAuth: string | null = null;
+    let initialAssetRedirect: RequestRedirect | undefined;
+    let redirectedAssetAuth: string | null = null;
+    let redirectedAssetRedirect: RequestRedirect | undefined;
+
+    let crossOriginSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      process.env.GITHUB_TOKEN = "test-token-for-redirect-strip";
+      crossOriginSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+
+        if (url === releaseUrl) {
+          releaseAuth = headers.get("authorization");
+          return new Response(
+            JSON.stringify({
+              tag_name: `build-${COMMIT}`,
+              draft: false,
+              target_commitish: COMMIT,
+              assets: [{ name: "build-manifest.json", url: initialAssetUrl }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === initialAssetUrl) {
+          initialAssetAuth = headers.get("authorization");
+          initialAssetRedirect = init?.redirect;
+          return new Response(null, {
+            status: 302,
+            headers: { location: finalAssetUrl },
+          });
+        }
+        if (url === finalAssetUrl) {
+          redirectedAssetAuth = headers.get("authorization");
+          redirectedAssetRedirect = init?.redirect;
+          return new Response(JSON.stringify(crossOriginFx.ghManifest), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        return realFetch(input, init);
+      });
+
+      const crossOriginRes = await verifyDeployment({
+        origin: crossOriginFx.originUrl,
+        githubApiBase: "https://api.github.com",
+      });
+      expect(crossOriginRes.verified).toBe(true);
+      expect(crossOriginRes.commit).toBe(COMMIT);
+      expect(crossOriginRes.filesChecked).toBe(7);
+      expect(releaseAuth).toBe("Bearer test-token-for-redirect-strip");
+      expect(initialAssetAuth).toBe("Bearer test-token-for-redirect-strip");
+      expect(initialAssetRedirect).toBe("manual");
+      expect(redirectedAssetAuth).toBeNull();
+      expect(redirectedAssetRedirect).toBe("manual");
+    } finally {
+      crossOriginSpy?.mockRestore();
+      if (prevGitHubToken === undefined) {
+        delete process.env.GITHUB_TOKEN;
+      } else {
+        process.env.GITHUB_TOKEN = prevGitHubToken;
+      }
+    }
   });
 
   it("fails closed on unquoted/entity-encoded/data-prefixed links, unsafe attributes, Unicode offset shifts, SVG integration points, and commented scripts while allowing benign prose", async () => {
