@@ -38,6 +38,7 @@ async function startFixture(options?: {
   draft?: boolean;
   targetCommitish?: string;
   assetUrlOverride?: string;
+  assetRedirectTo?: string;
 }): Promise<FixtureServers> {
   const html = `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`;
   const appJs = `console.log("times");`;
@@ -113,6 +114,11 @@ async function startFixture(options?: {
       return;
     }
     if (pathname === "/assets/build-manifest.json") {
+      if (options?.assetRedirectTo) {
+        res.writeHead(302, { location: options.assetRedirectTo });
+        res.end();
+        return;
+      }
       res.writeHead(200, { "content-type": "application/octet-stream" });
       res.end(JSON.stringify(ghManifest));
       return;
@@ -222,6 +228,28 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         githubApiBase: "http://api.github.com",
       }),
     ).rejects.toThrow(/https/i);
+
+    // Redirecting to an untrusted host or plaintext HTTP downgrade must fail closed BEFORE issuing the hop request
+    const untrustedRedirectFx = await startFixture({
+      assetRedirectTo: "http://github.com/downgrade/build-manifest.json",
+    });
+    await expect(
+      verifyDeployment({
+        origin: untrustedRedirectFx.originUrl,
+        githubApiBase: untrustedRedirectFx.githubApiUrl,
+      }),
+    ).rejects.toThrow(/untrusted redirected GitHub asset host/i);
+
+    // Excess redirect hops must fail closed
+    const loopRedirectFx = await startFixture({
+      assetRedirectTo: "/assets/build-manifest.json",
+    });
+    await expect(
+      verifyDeployment({
+        origin: loopRedirectFx.originUrl,
+        githubApiBase: loopRedirectFx.githubApiUrl,
+      }),
+    ).rejects.toThrow(/too many redirects/i);
   });
 
   it("fails closed on unquoted/entity-encoded/data-prefixed links, unsafe attributes, Unicode offset shifts, SVG integration points, and commented scripts while allowing benign prose", async () => {
@@ -405,6 +433,11 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         label: "SVG animate values list with javascript URI must fail closed",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><animate attributeName="href" values="#ok;javascript:alert(1)"/></svg></body></html>`,
         expected: /javascript:|unsupported SVG/i,
+      },
+      {
+        label: "meta refresh with leading whitespace before delay and javascript URI must fail closed",
+        html: `<!doctype html><html><head><meta http-equiv="refresh" content=" 0;url=javascript:alert(1)"><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script></body></html>`,
+        expected: /javascript: URI detected in meta refresh/i,
       },
       {
         label: "uppercase hex entity in javascript URI must be decoded and rejected",

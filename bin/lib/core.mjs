@@ -1050,7 +1050,7 @@ function auditHtmlElementList(elements, originUrl, allowedPaths, options = {}) {
         for (const attr of el.attrs) {
           if (attr.name !== "content") continue;
           const urlMatch =
-            /[;,\t\n\f\r ]+(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)"|'([^']*)'|(.*))/i.exec(
+            /^[\t\n\f\r ]*[0-9]+(?:\.[0-9]*)?[\t\n\f\r ]*(?:[;,][\t\n\f\r ]*|[\t\n\f\r ]+)(?:url[\t\n\f\r ]*=[\t\n\f\r ]*)?(?:"([^"]*)"|'([^']*)'|(.*))$/is.exec(
               attr.value,
             );
           const refreshTarget = urlMatch?.[1] ?? urlMatch?.[2] ?? urlMatch?.[3] ?? "";
@@ -1232,42 +1232,76 @@ async function fetchOfficialManifestFromGitHub(commit, githubApiBase) {
   if (typeof assetUrl !== "string" || !assetUrl) {
     throw new Error("GitHub manifest asset missing download URL");
   }
-  const parsedAssetUrl = new URL(assetUrl);
-  const isTrustedAssetUrl = (u) =>
-    (u.protocol === "https:" && ALLOWED_GITHUB_ASSET_HOSTS.has(u.hostname)) ||
-    (isLocalGithubApi && isLoopbackOrigin(u));
-  if (!isTrustedAssetUrl(parsedAssetUrl)) {
-    throw new Error(`Untrusted GitHub asset host: ${parsedAssetUrl.hostname}. Failing closed.`);
+  const isTrustedAssetUrl = (u) => {
+    if (u.username || u.password) return false;
+    return (
+      (u.protocol === "https:" && ALLOWED_GITHUB_ASSET_HOSTS.has(u.hostname)) ||
+      (isLocalGithubApi && isLoopbackOrigin(u))
+    );
+  };
+  let currentAssetUrl = new URL(assetUrl);
+  if (!isTrustedAssetUrl(currentAssetUrl)) {
+    throw new Error(`Untrusted GitHub asset host: ${currentAssetUrl.hostname}. Failing closed.`);
   }
 
-  const assetHeaders = {
+  let assetHeaders = {
     accept: "application/octet-stream",
     "user-agent": "times-cli/0.2.0",
   };
   if (
     process.env.GITHUB_TOKEN &&
-    parsedAssetUrl.protocol === "https:" &&
-    parsedAssetUrl.origin === apiBaseUrl.origin
+    currentAssetUrl.protocol === "https:" &&
+    currentAssetUrl.origin === apiBaseUrl.origin
   ) {
     assetHeaders.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
-  const assetRes = await fetch(assetUrl, {
-    method: "GET",
-    redirect: "follow",
-    cache: "no-store",
-    headers: assetHeaders,
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!assetRes.ok) {
-    throw new Error(`Failed to download GitHub manifest asset (HTTP ${assetRes.status})`);
-  }
-  if (assetRes.url) {
-    const finalAssetUrl = new URL(assetRes.url);
-    if (!isTrustedAssetUrl(finalAssetUrl)) {
-      throw new Error(
-        `Untrusted redirected GitHub asset host: ${finalAssetUrl.hostname}. Failing closed.`,
-      );
+
+  const maxAssetRedirects = 5;
+  let assetRes = null;
+  for (let hop = 0; hop <= maxAssetRedirects; hop++) {
+    assetRes = await fetch(currentAssetUrl.toString(), {
+      method: "GET",
+      redirect: "manual",
+      cache: "no-store",
+      headers: assetHeaders,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (
+      assetRes.status === 301 ||
+      assetRes.status === 302 ||
+      assetRes.status === 303 ||
+      assetRes.status === 307 ||
+      assetRes.status === 308
+    ) {
+      const location = assetRes.headers.get("location");
+      await assetRes.body?.cancel();
+      if (!location) {
+        throw new Error(
+          `GitHub asset redirect missing Location header (HTTP ${assetRes.status}). Failing closed.`,
+        );
+      }
+      if (hop === maxAssetRedirects) {
+        throw new Error("Too many redirects fetching GitHub manifest asset. Failing closed.");
+      }
+      const nextUrl = new URL(location, currentAssetUrl);
+      if (!isTrustedAssetUrl(nextUrl)) {
+        throw new Error(
+          `Untrusted redirected GitHub asset host: ${nextUrl.hostname} (${nextUrl.protocol}). Failing closed.`,
+        );
+      }
+      if (nextUrl.origin !== currentAssetUrl.origin && "authorization" in assetHeaders) {
+        const { authorization: _omitted, ...rest } = assetHeaders;
+        assetHeaders = rest;
+      }
+      currentAssetUrl = nextUrl;
+      continue;
     }
+    break;
+  }
+  if (!assetRes || !assetRes.ok) {
+    throw new Error(
+      `Failed to download GitHub manifest asset (HTTP ${assetRes?.status ?? "unknown"})`,
+    );
   }
   const raw = await assetRes.text();
   return {
