@@ -215,9 +215,16 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
     await expect(
       verifyDeployment({ origin: badHostFx.originUrl, githubApiBase: badHostFx.githubApiUrl }),
     ).rejects.toThrow(/untrusted.*asset host/i);
+
+    await expect(
+      verifyDeployment({
+        origin: badHostFx.originUrl,
+        githubApiBase: "http://api.github.com",
+      }),
+    ).rejects.toThrow(/https/i);
   });
 
-  it("fails closed on unquoted/entity-encoded/data-prefixed links, unsafe attributes, and commented scripts while allowing benign prose", async () => {
+  it("fails closed on unquoted/entity-encoded/data-prefixed links, unsafe attributes, Unicode offset shifts, SVG integration points, and commented scripts while allowing benign prose", async () => {
     const cases = [
       {
         label: "unquoted stylesheet link",
@@ -268,6 +275,21 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         label: "commented-out only script tag",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><!-- <script type="module" src="/assets/app.deadbeef.js"></script> --></body></html>`,
         expected: /script.*not found/i,
+      },
+      {
+        label: "iframe after Unicode U+0130 character",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><p>İ</p><iframe src="https://evil.example"></iframe></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "iframe inside SVG title HTML integration point",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><title><iframe src="https://evil.example"></iframe></title></svg></body></html>`,
+        expected: /iframe/i,
+      },
+      {
+        label: "script inside foreign SVG element",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><svg><script href="https://evil.example/x.js"/></svg></body></html>`,
+        expected: /foreign content/i,
       },
     ];
 
