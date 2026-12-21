@@ -382,6 +382,21 @@ describe("Fail-Closed GitHub build-manifest verification", () => {
         expected: /unmatched closing tag|unclosed foreign element/i,
       },
       {
+        label: "frameset insertion mode ignoring title must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><script type="module" src="/assets/app.deadbeef.js"></script><frameset><title><frame src="https://evil.example" onload="alert(1)"></title></frameset></html>`,
+        expected: /unsupported <frameset>/i,
+      },
+      {
+        label: "select insertion mode ignoring title must fail closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><select><title><script src="/unverified.js"></script></title></select></body></html>`,
+        expected: /unsupported <title> inside <select>/i,
+      },
+      {
+        label: "self-closing slash on select still enters select insertion mode and fails closed",
+        html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><select/><title><script src="/unverified.js"></script></title></select></body></html>`,
+        expected: /unsupported <title> inside <select>/i,
+      },
+      {
         label: "uppercase hex entity in javascript URI must be decoded and rejected",
         html: `<!doctype html><html><head><link rel="stylesheet" href="/styles.css" /></head><body><script type="module" src="/assets/app.deadbeef.js"></script><a href="java&#X73;cript:alert(1)">x</a></body></html>`,
         expected: /javascript:/i,
