@@ -91,7 +91,7 @@ export function encode(...fields) {
   return out;
 }
 
-export function concat(...parts) {
+export function concatArray(parts) {
   let total = 0;
   for (const p of parts) total += p.byteLength;
   const out = new Uint8Array(total);
@@ -101,6 +101,10 @@ export function concat(...parts) {
     offset += p.byteLength;
   }
   return out;
+}
+
+export function concat(...parts) {
+  return concatArray(parts);
 }
 
 export async function hkdfSha256(ikm, salt, info, length = KEY_BYTES) {
@@ -1435,15 +1439,42 @@ export function sanitizeFilename(rawName, fallback = "attachment.bin") {
 /**
  * Safely writes bytes inside `outputDir` with strict path-traversal & symlink escape protection.
  */
-export async function safeWriteFileInDir(outputDir, rawName, bytes) {
+export async function safeWriteFileInDir(outputDir, rawName, bytes, opts = {}) {
   if (typeof outputDir !== "string" || !outputDir.trim()) {
     throw new Error("outputDir is required");
   }
-  await fs.mkdir(outputDir, { recursive: true });
+  const expectedDir = opts?.expectedDir ?? null;
+  const sourcePath = opts?.sourcePath ?? null;
+  if (!expectedDir) {
+    await fs.mkdir(outputDir, { recursive: true });
+  }
+  if (sourcePath) {
+    const preSourceStat = await fs.lstat(sourcePath);
+    if (
+      preSourceStat.isSymbolicLink() ||
+      !preSourceStat.isDirectory() ||
+      (expectedDir && (preSourceStat.dev !== expectedDir.dev || preSourceStat.ino !== expectedDir.ino))
+    ) {
+      throw new Error("Refusing to write decrypted attachment: target directory changed");
+    }
+  }
   const realDir = await fs.realpath(outputDir);
+  const realDirStat = await fs.lstat(realDir);
+  if (
+    !realDirStat.isDirectory() ||
+    (expectedDir && (realDirStat.dev !== expectedDir.dev || realDirStat.ino !== expectedDir.ino))
+  ) {
+    throw new Error("Refusing to write decrypted attachment: target directory changed");
+  }
+  const dirId = expectedDir ?? { dev: realDirStat.dev, ino: realDirStat.ino };
   const safeName = sanitizeFilename(rawName);
   const ext = path.extname(safeName);
   const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+  const createFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW ?? 0);
 
   for (let attempt = 0; attempt < 1000; attempt++) {
     const candidateName = attempt === 0 ? safeName : `${stem}-${attempt}${ext}`;
@@ -1453,20 +1484,62 @@ export async function safeWriteFileInDir(outputDir, rawName, bytes) {
       throw new Error("Path traversal blocked: target escapes outputDir");
     }
     try {
-      const handle = await fs.open(candidatePath, "wx", 0o600);
+      const handle = await fs.open(candidatePath, createFlags, 0o600);
+      let wrote = false;
       try {
+        await handle.chmod(0o600);
+        const [handleStat, currentDirStat, writtenReal, writtenLstat] = await Promise.all([
+          handle.stat(),
+          fs.lstat(realDir),
+          fs.realpath(candidatePath),
+          fs.lstat(candidatePath),
+        ]);
+        let sourceUnchanged = true;
+        if (sourcePath) {
+          const currentSourceStat = await fs.lstat(sourcePath);
+          sourceUnchanged =
+            !currentSourceStat.isSymbolicLink() &&
+            currentSourceStat.isDirectory() &&
+            currentSourceStat.dev === dirId.dev &&
+            currentSourceStat.ino === dirId.ino;
+        }
+        const dirUnchanged =
+          sourceUnchanged &&
+          !currentDirStat.isSymbolicLink() &&
+          currentDirStat.isDirectory() &&
+          currentDirStat.dev === dirId.dev &&
+          currentDirStat.ino === dirId.ino;
+        const writtenRel = path.relative(realDir, writtenReal);
+        const fileMatchesHandle =
+          handleStat.isFile() &&
+          !writtenLstat.isSymbolicLink() &&
+          writtenLstat.dev === handleStat.dev &&
+          writtenLstat.ino === handleStat.ino &&
+          Boolean(writtenRel) &&
+          !writtenRel.startsWith("..") &&
+          !path.isAbsolute(writtenRel) &&
+          !writtenRel.includes(path.sep);
+        if (!dirUnchanged || !fileMatchesHandle) {
+          throw new Error("Symlink escape blocked: target escapes outputDir");
+        }
         await handle.writeFile(bytes);
-        await handle.chmod(0o600).catch(() => {});
+        wrote = true;
+        return { savedPath: writtenReal, safeName: candidateName };
+      } catch (innerErr) {
+        if (!wrote) {
+          try {
+            const [hs, ls] = await Promise.all([handle.stat(), fs.lstat(candidatePath)]);
+            if (!ls.isSymbolicLink() && ls.dev === hs.dev && ls.ino === hs.ino) {
+              await fs.unlink(candidatePath);
+            }
+          } catch {
+            // ignore cleanup error if already removed
+          }
+        }
+        throw innerErr;
       } finally {
         await handle.close();
       }
-      const writtenReal = await fs.realpath(candidatePath);
-      const writtenRel = path.relative(realDir, writtenReal);
-      if (!writtenRel || writtenRel.startsWith("..") || path.isAbsolute(writtenRel)) {
-        await fs.rm(candidatePath, { force: true }).catch(() => {});
-        throw new Error("Symlink escape blocked: target escapes outputDir");
-      }
-      return { savedPath: writtenReal, safeName: candidateName };
     } catch (err) {
       if (err && err.code === "EEXIST") continue;
       throw err;
@@ -1493,7 +1566,16 @@ export async function safeWriteAttachmentOutput(outputPath, rawName, bytes) {
     throw new Error("Refusing to write decrypted attachment through symlink");
   }
   if (existing?.isDirectory()) {
-    return safeWriteFileInDir(outputPath, rawName, bytes);
+    const expectedDir = { dev: existing.dev, ino: existing.ino };
+    const realDir = await fs.realpath(outputPath);
+    const realStat = await fs.lstat(realDir);
+    if (!realStat.isDirectory() || realStat.dev !== expectedDir.dev || realStat.ino !== expectedDir.ino) {
+      throw new Error("Refusing to write decrypted attachment: target directory changed");
+    }
+    return safeWriteFileInDir(realDir, rawName, bytes, {
+      expectedDir,
+      sourcePath: outputPath,
+    });
   }
   const flags =
     fsConstants.O_WRONLY |
@@ -1502,8 +1584,12 @@ export async function safeWriteAttachmentOutput(outputPath, rawName, bytes) {
     (fsConstants.O_NOFOLLOW ?? 0);
   const handle = await fs.open(outputPath, flags, 0o600);
   try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error("Refusing to write decrypted attachment to non-regular file");
+    }
+    await handle.chmod(0o600);
     await handle.writeFile(bytes);
-    await handle.chmod(0o600).catch(() => {});
   } finally {
     await handle.close();
   }
@@ -1554,7 +1640,7 @@ export async function readBoundedResponseBytes(res, expectedBytes, label = "Atta
         `${label} response size mismatch (expected ${expectedBytes} bytes, got ${total})`,
       );
     }
-    return concat(...chunks);
+    return concatArray(chunks);
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (bytes.byteLength > expectedBytes) {
@@ -1670,7 +1756,7 @@ export async function downloadAndDecryptAttachment(att, attKey, ctx, fetchRespon
         ),
       );
     }
-    const plain = concat(...chunks);
+    const plain = concatArray(chunks);
     if (plain.byteLength !== meta.plainBytes) {
       throw new Error("Decrypted attachment length mismatch");
     }
@@ -2151,11 +2237,12 @@ export async function searchAgentItems({
 
   const matches = [];
   const seenIds = new Set();
+  let examined = 0;
   let scanned = 0;
   let before = null;
 
-  while (scanned < scanBudget && matches.length < maxMatches) {
-    const pageLimit = Math.min(100, scanBudget - scanned);
+  while (examined < scanBudget && matches.length < maxMatches) {
+    const pageLimit = Math.min(100, scanBudget - examined);
     const qs = new URLSearchParams({ limit: String(pageLimit) });
     if (before !== null) qs.set("before", String(before));
 
@@ -2164,13 +2251,17 @@ export async function searchAgentItems({
     if (page.length === 0) break;
 
     let nextBefore = null;
+    let newInPage = 0;
     for (const dto of page) {
+      if (examined >= scanBudget) break;
+      examined++;
       if (typeof dto?.createdAt === "number" && Number.isFinite(dto.createdAt)) {
         nextBefore =
           nextBefore === null ? dto.createdAt : Math.min(nextBefore, dto.createdAt);
       }
       if (seenIds.has(dto.id)) continue;
       seenIds.add(dto.id);
+      newInPage++;
       scanned++;
       const dec = await decryptItemDto(creds, dto);
       dec.dek.fill(0);
@@ -2193,6 +2284,7 @@ export async function searchAgentItems({
         if (matches.length >= maxMatches) break;
       }
     }
+    if (newInPage === 0) break;
     if (page.length < pageLimit) break;
     if (nextBefore === null || (before !== null && nextBefore >= before)) break;
     before = nextBefore;

@@ -18,6 +18,7 @@ import {
   itemAad,
   readBoundedResponseBytes,
   safeWriteAttachmentOutput,
+  safeWriteFileInDir,
   searchAgentItems,
   toBase64Url,
   validateAttachmentDownloadMeta,
@@ -103,6 +104,28 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
     await expect(readBoundedResponseBytes(truncated, 26, "Attachment chunk 0")).rejects.toThrow(
       /size mismatch \(expected 26 bytes, got 4\)/,
     );
+
+    // 140,000 one-byte chunks must assemble cleanly without hitting JS argument-count limits
+    const fragmentCount = 140_000;
+    let emitted = 0;
+    const fragmentedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted >= fragmentCount) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array([emitted & 0xff]));
+        emitted++;
+      },
+    });
+    const assembled = await readBoundedResponseBytes(
+      new Response(fragmentedStream, { status: 200 }),
+      fragmentCount,
+      "Fragmented attachment",
+    );
+    expect(assembled.byteLength).toBe(fragmentCount);
+    expect(assembled[0]).toBe(0);
+    expect(assembled[fragmentCount - 1]).toBe((fragmentCount - 1) & 0xff);
   });
 
   it("round-trips valid chunked attachments and rejects truncated chunks before AAD/decrypt", async () => {
@@ -168,12 +191,32 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
     const fileStat = await fs.stat(explicitFile);
     expect(fileStat.mode & 0o777).toBe(0o600);
 
+    // Existing world-readable 0644 file must be restricted to 0600 before writing plaintext
+    const existingLoose = path.join(tmpDir, "existing-loose.txt");
+    await fs.writeFile(existingLoose, "stale", { mode: 0o644 });
+    await fs.chmod(existingLoose, 0o644);
+    expect((await fs.stat(existingLoose)).mode & 0o777).toBe(0o644);
+    await safeWriteAttachmentOutput(existingLoose, "ignored.txt", bytes);
+    expect((await fs.stat(existingLoose)).mode & 0o777).toBe(0o600);
+    expect(await fs.readFile(existingLoose)).toEqual(Buffer.from(bytes));
+
     const outDir = path.join(tmpDir, "dir-target");
     await fs.mkdir(outDir);
     const savedInDir = await safeWriteAttachmentOutput(outDir, "../escape.txt", bytes);
     expect(path.dirname(savedInDir.savedPath)).toBe(await fs.realpath(outDir));
     expect(savedInDir.safeName).toBe("escape.txt");
     expect((await fs.stat(savedInDir.savedPath)).mode & 0o777).toBe(0o600);
+
+    // Directory identity check refuses writing if target directory inode no longer matches
+    const swappedDir = path.join(tmpDir, "swapped-dir");
+    await fs.mkdir(swappedDir);
+    const origDirStat = await fs.lstat(outDir);
+    await expect(
+      safeWriteFileInDir(swappedDir, "secret.txt", bytes, {
+        expectedDir: { dev: origDirStat.dev, ino: origDirStat.ino },
+      }),
+    ).rejects.toThrow(/target directory changed/);
+    expect(await fs.readdir(swappedDir)).toEqual([]);
 
     // Dangling symlink must be refused before creating the target file
     const outsideTarget = path.join(tmpDir, "must-not-create.txt");
@@ -256,15 +299,20 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
     expect(result.scanned).toBe(1);
     expect(requestCount).toBe(1);
 
-    // Server ignores `before` cursor and always returns `limit` items with identical createdAt;
-    // searchAgentItems must break after observing the non-advancing cursor (2 requests, not infinite).
+    // Server repeats the same item ID while strictly decreasing `createdAt` across full pages;
+    // searchAgentItems must bound examined entries independently of deduplicated counts.
     requestCount = 0;
+    let decreasingTs = 1_700_000_000_000;
     const serverRepeat = http.createServer((req, res) => {
       requestCount++;
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const reqLimit = Math.max(1, Number(url.searchParams.get("limit") ?? "2"));
+      const items = Array.from({ length: reqLimit }, () => {
+        decreasingTs -= 1000;
+        return { ...cachedDto, createdAt: decreasingTs };
+      });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ items: Array.from({ length: reqLimit }, () => cachedDto) }));
+      res.end(JSON.stringify({ items }));
     });
     await new Promise<void>((resolve) => serverRepeat.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => new Promise<void>((resolve) => serverRepeat.close(() => resolve())));
@@ -300,18 +348,30 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
       { mode: 0o600 },
     );
 
-    const repeated = await searchAgentItems({
+    const repeatedSmall = await searchAgentItems({
       query: "needle",
       limit: 5,
-      maxScan: 10,
+      maxScan: 2,
       credentialsPath: credsPath2,
       verifyOptions: { allowUnverifiedLocal: true },
     });
-    expect(repeated.scanned).toBe(1);
+    expect(repeatedSmall.scanned).toBe(1);
+    expect(requestCount).toBe(1);
+
+    // Even with a large scan budget spanning >1 page, a page contributing no new IDs stops pagination immediately.
+    requestCount = 0;
+    const repeatedMultiPage = await searchAgentItems({
+      query: "needle",
+      limit: 5,
+      maxScan: 300,
+      credentialsPath: credsPath2,
+      verifyOptions: { allowUnverifiedLocal: true },
+    });
+    expect(repeatedMultiPage.scanned).toBe(1);
     expect(requestCount).toBe(2);
   });
 
-  it("handles non-object JSON-RPC requests and rejects non-integer MCP numeric params cleanly", async () => {
+  it("handles non-object JSON-RPC requests, id-less invalid requests, notifications, and non-integer params cleanly", async () => {
     const responses = await new Promise<Array<Record<string, unknown>>>((resolvePromise, reject) => {
       const child = spawn(process.execPath, [MCP_BIN], {
         stdio: ["pipe", "pipe", "pipe"],
@@ -325,15 +385,16 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
         buf = lines.pop() ?? "";
         for (const line of lines) {
           if (!line.trim()) continue;
-          out.push(JSON.parse(line) as Record<string, unknown>);
-          if (out.length >= 4) child.stdin.end();
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          out.push(msg);
+          if (msg.id === 4) child.stdin.end();
         }
       });
       child.stderr.on("data", (d) => {
         stderr += d.toString("utf8");
       });
       child.on("close", (code) => {
-        if (out.length < 4) {
+        if (!out.some((m) => m.id === 4)) {
           reject(new Error(`times-mcp exited early (${code}): ${stderr}`));
         } else {
           resolvePromise(out);
@@ -341,6 +402,17 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
       });
 
       child.stdin.write("null\n");
+      child.stdin.write("{}\n");
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0" })}\n`);
+      // Notifications (no id, valid method string) must not produce any JSON-RPC response
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "ping" })}\n`);
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "tools/call",
+          params: { name: "times_list", arguments: "not-an-object" },
+        })}\n`,
+      );
       child.stdin.write(
         `${JSON.stringify({
           jsonrpc: "2.0",
@@ -366,16 +438,24 @@ describe("CLI & MCP attachment download, cursor, and JSON-RPC hardening", () => 
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" })}\n`);
     });
 
+    expect(responses).toHaveLength(6);
+    expect(responses[0]?.id).toBeNull();
     expect((responses[0]?.error as { code: number }).code).toBe(-32600);
-    expect((responses[1]?.result as { isError: boolean }).isError).toBe(true);
+    expect(responses[1]?.id).toBeNull();
+    expect((responses[1]?.error as { code: number }).code).toBe(-32600);
+    expect(responses[2]?.id).toBeNull();
+    expect((responses[2]?.error as { code: number }).code).toBe(-32600);
+    expect(responses[3]?.id).toBe(2);
+    expect((responses[3]?.result as { isError: boolean }).isError).toBe(true);
     expect(
-      ((responses[1]?.result as { content: Array<{ text: string }> }).content[0]?.text ?? ""),
+      ((responses[3]?.result as { content: Array<{ text: string }> }).content[0]?.text ?? ""),
     ).toContain("waitSeconds must be an integer between 0 and 30");
-    expect((responses[2]?.result as { isError: boolean }).isError).toBe(true);
+    expect(responses[4]?.id).toBe(3);
+    expect((responses[4]?.result as { isError: boolean }).isError).toBe(true);
     expect(
-      ((responses[2]?.result as { content: Array<{ text: string }> }).content[0]?.text ?? ""),
+      ((responses[4]?.result as { content: Array<{ text: string }> }).content[0]?.text ?? ""),
     ).toContain("limit must be an integer between 1 and 100");
-    expect(responses[3]?.id).toBe(4);
-    expect(responses[3]?.result).toEqual({});
+    expect(responses[5]?.id).toBe(4);
+    expect(responses[5]?.result).toEqual({});
   });
 });

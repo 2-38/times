@@ -32,6 +32,7 @@ import {
   attenuateAgentMandate,
   completeAgentPairing,
   concat,
+  concatArray,
   configDir,
   decryptItemDto,
   defaultAgentCredentialsPath,
@@ -138,7 +139,7 @@ async function readStdinIfPiped() {
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
   }
-  return decoder.decode(concat(...chunks));
+  return decoder.decode(concatArray(chunks));
 }
 
 /* ------------------------------------------------------------------ */

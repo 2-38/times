@@ -225,6 +225,7 @@ const TOOLS = [
 ];
 
 function sendMessage(msg) {
+  if (msg.id === undefined) return;
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
@@ -425,13 +426,11 @@ rl.on("line", async (line) => {
   const { id, method } = req;
   const rawParams = req.params;
   if (typeof method !== "string" || !method) {
-    if (id !== undefined) {
-      sendMessage({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32600, message: "Invalid Request" },
-      });
-    }
+    sendMessage({
+      jsonrpc: "2.0",
+      id: id === undefined ? null : id,
+      error: { code: -32600, message: "Invalid Request" },
+    });
     return;
   }
   if (
