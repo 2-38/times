@@ -10,6 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1455,6 +1456,7 @@ export async function safeWriteFileInDir(outputDir, rawName, bytes) {
       const handle = await fs.open(candidatePath, "wx", 0o600);
       try {
         await handle.writeFile(bytes);
+        await handle.chmod(0o600).catch(() => {});
       } finally {
         await handle.close();
       }
@@ -1471,6 +1473,233 @@ export async function safeWriteFileInDir(outputDir, rawName, bytes) {
     }
   }
   throw new Error("Could not allocate unique filename inside outputDir");
+}
+
+/**
+ * Safely writes a decrypted attachment to either a directory (via `safeWriteFileInDir`)
+ * or an explicit file path (refusing symlinks including dangling symlinks and enforcing 0600).
+ */
+export async function safeWriteAttachmentOutput(outputPath, rawName, bytes) {
+  if (typeof outputPath !== "string" || !outputPath.trim()) {
+    throw new Error("outputPath is required");
+  }
+  let existing = null;
+  try {
+    existing = await fs.lstat(outputPath);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  if (existing?.isSymbolicLink()) {
+    throw new Error("Refusing to write decrypted attachment through symlink");
+  }
+  if (existing?.isDirectory()) {
+    return safeWriteFileInDir(outputPath, rawName, bytes);
+  }
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_TRUNC |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(outputPath, flags, 0o600);
+  try {
+    await handle.writeFile(bytes);
+    await handle.chmod(0o600).catch(() => {});
+  } finally {
+    await handle.close();
+  }
+  return {
+    savedPath: path.resolve(outputPath),
+    safeName: path.basename(outputPath),
+  };
+}
+
+/**
+ * Reads an HTTP response body while enforcing an exact byte cap before allocating,
+ * cancelling the underlying stream immediately on overflow.
+ */
+export async function readBoundedResponseBytes(res, expectedBytes, label = "Attachment") {
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0) {
+    throw new Error(`${label}: invalid expected byte length`);
+  }
+  const contentLengthHeader = res.headers?.get?.("content-length");
+  const contentEncoding = res.headers?.get?.("content-encoding");
+  if (contentLengthHeader && !contentEncoding) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > expectedBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`${label} response exceeds expected size (${expectedBytes} bytes)`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > expectedBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`${label} response exceeds expected size (${expectedBytes} bytes)`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    if (total !== expectedBytes) {
+      throw new Error(
+        `${label} response size mismatch (expected ${expectedBytes} bytes, got ${total})`,
+      );
+    }
+    return concat(...chunks);
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength > expectedBytes) {
+    throw new Error(`${label} response exceeds expected size (${expectedBytes} bytes)`);
+  }
+  if (bytes.byteLength !== expectedBytes) {
+    throw new Error(
+      `${label} response size mismatch (expected ${expectedBytes} bytes, got ${bytes.byteLength})`,
+    );
+  }
+  return bytes;
+}
+
+/**
+ * Validates decrypted attachment metadata before issuing any attachment or chunk requests.
+ */
+export function validateAttachmentDownloadMeta(att) {
+  if (!att || typeof att !== "object") {
+    throw new Error("Invalid attachment metadata");
+  }
+  if (typeof att.attachmentId !== "string") {
+    throw new Error("Invalid attachment metadata: attachmentId is required");
+  }
+  uuidToBytes(att.attachmentId);
+  if (typeof att.nonce !== "string" || !att.nonce) {
+    throw new Error("Invalid attachment metadata: nonce is required");
+  }
+  if (
+    !Number.isSafeInteger(att.plainBytes) ||
+    att.plainBytes < 1 ||
+    att.plainBytes > MAX_ATTACHMENT_PLAIN_BYTES
+  ) {
+    throw new Error("Invalid attachment metadata: plainBytes out of range");
+  }
+  const hasChunkCount =
+    att.chunkCount !== undefined && att.chunkCount !== null && att.chunkCount !== 0;
+  if (hasChunkCount) {
+    if (!Number.isSafeInteger(att.chunkCount) || att.chunkCount < 1) {
+      throw new Error("Invalid attachment metadata: chunkCount must be a positive integer");
+    }
+    const chunkSize =
+      att.chunkBytes === undefined || att.chunkBytes === null
+        ? ATTACHMENT_CHUNK_PLAIN_BYTES
+        : att.chunkBytes;
+    if (
+      !Number.isSafeInteger(chunkSize) ||
+      chunkSize < 1 ||
+      chunkSize > ATTACHMENT_CHUNK_PLAIN_BYTES
+    ) {
+      throw new Error("Invalid attachment metadata: chunkBytes out of range");
+    }
+    const expectedChunkCount = Math.ceil(att.plainBytes / chunkSize);
+    if (att.chunkCount !== expectedChunkCount) {
+      throw new Error(
+        `Invalid attachment metadata: chunkCount ${att.chunkCount} does not match plainBytes ${att.plainBytes}`,
+      );
+    }
+    const noncePrefix = fromBase64Url(att.nonce);
+    if (noncePrefix.byteLength !== NONCE_PREFIX_BYTES) {
+      throw new Error("Invalid attachment metadata: chunk nonce prefix length mismatch");
+    }
+    return {
+      chunked: true,
+      plainBytes: att.plainBytes,
+      chunkCount: att.chunkCount,
+      chunkSize,
+      nonce: noncePrefix,
+    };
+  }
+  const nonce = fromBase64Url(att.nonce);
+  if (nonce.byteLength !== NONCE_BYTES) {
+    throw new Error("Invalid attachment metadata: nonce length mismatch");
+  }
+  return {
+    chunked: false,
+    plainBytes: att.plainBytes,
+    chunkCount: 0,
+    chunkSize: att.plainBytes,
+    nonce,
+  };
+}
+
+/**
+ * Downloads and decrypts a single or chunked attachment using exact per-chunk bounds and AAD.
+ */
+export async function downloadAndDecryptAttachment(att, attKey, ctx, fetchResponse) {
+  const meta = validateAttachmentDownloadMeta(att);
+  if (meta.chunked) {
+    const chunks = [];
+    for (let i = 0; i < meta.chunkCount; i++) {
+      const expectedPlainBytes = Math.min(meta.chunkSize, meta.plainBytes - i * meta.chunkSize);
+      const expectedCipherBytes = expectedPlainBytes + TAG_BYTES;
+      const res = await fetchResponse({ chunked: true, chunkIndex: i });
+      if (!res.ok) throw new Error(`Attachment chunk ${i} download failed (HTTP ${res.status})`);
+      const chunkCipher = await readBoundedResponseBytes(
+        res,
+        expectedCipherBytes,
+        `Attachment chunk ${i}`,
+      );
+      chunks.push(
+        await aesGcmDecrypt(
+          attKey,
+          attachmentChunkNonce(meta.nonce, i),
+          chunkCipher,
+          attachmentChunkAad(
+            ctx,
+            att.attachmentId,
+            i,
+            meta.chunkCount,
+            meta.plainBytes,
+            expectedPlainBytes,
+          ),
+        ),
+      );
+    }
+    const plain = concat(...chunks);
+    if (plain.byteLength !== meta.plainBytes) {
+      throw new Error("Decrypted attachment length mismatch");
+    }
+    return plain;
+  }
+
+  const expectedCipherBytes = meta.plainBytes + TAG_BYTES;
+  const res = await fetchResponse({ chunked: false, chunkIndex: null });
+  if (!res.ok) throw new Error(`Attachment download failed (HTTP ${res.status})`);
+  const cipher = await readBoundedResponseBytes(res, expectedCipherBytes, "Attachment");
+  const plain = await aesGcmDecrypt(
+    attKey,
+    meta.nonce,
+    cipher,
+    itemAad(ctx, "attachment", att.attachmentId),
+  );
+  if (plain.byteLength !== meta.plainBytes) {
+    throw new Error("Decrypted attachment length mismatch");
+  }
+  return plain;
+}
+
+function parseWaitSeconds(value) {
+  if (value === undefined || value === null || value === "") return 0;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error("waitSeconds must be a non-negative finite number");
+  }
+  return num;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1725,7 +1954,8 @@ export async function completeAgentPairing({
 
   await verifyDeployment({ ...verifyOptions, origin: pending.origin });
 
-  const deadline = Date.now() + Math.max(0, Number(waitSeconds || 0)) * 1000;
+  const waitSec = parseWaitSeconds(waitSeconds);
+  const deadline = Date.now() + waitSec * 1000;
   let pollData = null;
 
   for (;;) {
@@ -1920,6 +2150,7 @@ export async function searchAgentItems({
   const scanBudget = Math.max(1, Math.min(500, Number(maxScan) || 200));
 
   const matches = [];
+  const seenIds = new Set();
   let scanned = 0;
   let before = null;
 
@@ -1929,10 +2160,17 @@ export async function searchAgentItems({
     if (before !== null) qs.set("before", String(before));
 
     const { data } = await agentJson(creds, "GET", `/api/agent/items?${qs.toString()}`);
-    const page = data.items || [];
+    const page = Array.isArray(data.items) ? data.items : [];
     if (page.length === 0) break;
 
+    let nextBefore = null;
     for (const dto of page) {
+      if (typeof dto?.createdAt === "number" && Number.isFinite(dto.createdAt)) {
+        nextBefore =
+          nextBefore === null ? dto.createdAt : Math.min(nextBefore, dto.createdAt);
+      }
+      if (seenIds.has(dto.id)) continue;
+      seenIds.add(dto.id);
       scanned++;
       const dec = await decryptItemDto(creds, dto);
       dec.dek.fill(0);
@@ -1954,9 +2192,10 @@ export async function searchAgentItems({
         });
         if (matches.length >= maxMatches) break;
       }
-      before = dto.createdAt;
     }
     if (page.length < pageLimit) break;
+    if (nextBefore === null || (before !== null && nextBefore >= before)) break;
+    before = nextBefore;
   }
 
   return {
@@ -1988,9 +2227,17 @@ export async function getAgentAttachment({
   const { data } = await agentJson(creds, "GET", `/api/agent/items/${encodeURIComponent(itemId)}`);
   const item = await decryptItemDto(creds, data.item);
 
-  const att = attachmentId
-    ? item.attachments.find((a) => a.attachmentId === attachmentId)
-    : item.attachments[Number(attachmentIndex) || 0];
+  let att;
+  if (attachmentId) {
+    att = item.attachments.find((a) => a.attachmentId === attachmentId);
+  } else {
+    const idx = attachmentIndex === undefined ? 0 : attachmentIndex;
+    if (!Number.isInteger(idx) || idx < 0) {
+      item.dek.fill(0);
+      throw new Error("attachmentIndex must be a non-negative integer");
+    }
+    att = item.attachments[idx];
+  }
   if (!att) {
     item.dek.fill(0);
     throw new Error("Attachment not found on item");
@@ -2002,59 +2249,23 @@ export async function getAgentAttachment({
     itemId: item.id,
     version: item.formatVersion,
   };
-  const attKey = await deriveAttachmentKey(item.dek, ctx, att.attachmentId);
-
+  let attKey = null;
   let plain;
   try {
-    if (att.chunkCount && att.chunkCount > 0) {
-      const noncePrefix = fromBase64Url(att.nonce);
-      const chunks = [];
-      for (let i = 0; i < att.chunkCount; i++) {
-        const res = await agentFetch(
-          creds,
-          "GET",
-          `/api/agent/attachments/${encodeURIComponent(att.attachmentId)}/chunks/${i}`,
-          { timeoutMs: 60_000 },
-        );
-        if (!res.ok) throw new Error(`Attachment chunk ${i} download failed (HTTP ${res.status})`);
-        const chunkCipher = new Uint8Array(await res.arrayBuffer());
-        const chunkPlainBytes = chunkCipher.byteLength - TAG_BYTES;
-        chunks.push(
-          await aesGcmDecrypt(
-            attKey,
-            attachmentChunkNonce(noncePrefix, i),
-            chunkCipher,
-            attachmentChunkAad(
-              ctx,
-              att.attachmentId,
-              i,
-              att.chunkCount,
-              att.plainBytes,
-              chunkPlainBytes,
-            ),
-          ),
-        );
-      }
-      plain = concat(...chunks);
-    } else {
-      const res = await agentFetch(
+    attKey = await deriveAttachmentKey(item.dek, ctx, att.attachmentId);
+    plain = await downloadAndDecryptAttachment(att, attKey, ctx, ({ chunked, chunkIndex }) =>
+      agentFetch(
         creds,
         "GET",
-        `/api/agent/attachments/${encodeURIComponent(att.attachmentId)}`,
+        chunked
+          ? `/api/agent/attachments/${encodeURIComponent(att.attachmentId)}/chunks/${chunkIndex}`
+          : `/api/agent/attachments/${encodeURIComponent(att.attachmentId)}`,
         { timeoutMs: 60_000 },
-      );
-      if (!res.ok) throw new Error(`Attachment download failed (HTTP ${res.status})`);
-      const cipher = new Uint8Array(await res.arrayBuffer());
-      plain = await aesGcmDecrypt(
-        attKey,
-        fromBase64Url(att.nonce),
-        cipher,
-        itemAad(ctx, "attachment", att.attachmentId),
-      );
-    }
+      ),
+    );
   } finally {
     item.dek.fill(0);
-    attKey.fill(0);
+    attKey?.fill(0);
   }
 
   const { savedPath, safeName } = await safeWriteFileInDir(outputDir, att.name, plain);
@@ -2230,7 +2441,8 @@ export async function postAgentItem({
 }
 
 async function pollAndResumeDelete(creds, pending, waitSeconds) {
-  const deadline = Date.now() + Math.max(0, Number(waitSeconds || 0)) * 1000;
+  const waitSec = parseWaitSeconds(waitSeconds);
+  const deadline = Date.now() + waitSec * 1000;
   let statusData;
   for (;;) {
     const res = await agentJson(
@@ -2345,8 +2557,9 @@ export async function deleteAgentItem({
   };
   await writeSecretJson(pendingApprovalPath(apr.approvalId), pending);
 
-  if (Number(waitSeconds) > 0) {
-    return pollAndResumeDelete(creds, pending, waitSeconds);
+  const waitSec = parseWaitSeconds(waitSeconds);
+  if (waitSec > 0) {
+    return pollAndResumeDelete(creds, pending, waitSec);
   }
 
   return {
