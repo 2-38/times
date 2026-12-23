@@ -1,4 +1,5 @@
 import { fromBase64Url, toBase64Url } from "../../../packages/protocol/src/base64url.ts";
+import { DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT } from "../../../packages/protocol/src/limits.ts";
 import { badRequest, payloadTooLarge } from "./errors.ts";
 
 export function nowMs(): number {
@@ -128,4 +129,34 @@ export function generateUserCode(): string {
 
 export function normalizeUserCode(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+/**
+ * Strictly parses the `limit` / `before` query parameters of the item list endpoints.
+ * Absent or empty values fall back to the defaults (no cursor / default page size);
+ * anything else must be a canonical decimal integer. A malformed cursor used to be ignored
+ * silently, which made clients restart from the newest page and loop forever.
+ * `limit` above the server maximum is still clamped for backward compatibility.
+ */
+export function parseListQuery(
+  limitRaw: string | undefined,
+  beforeRaw: string | undefined,
+): { limit: number; before: number | null } {
+  let limit = DEFAULT_LIST_LIMIT;
+  if (limitRaw !== undefined && limitRaw !== "") {
+    const n = /^\d+$/.test(limitRaw) ? Number(limitRaw) : Number.NaN;
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw badRequest("limit must be a positive integer");
+    }
+    limit = Math.min(MAX_LIST_LIMIT, n);
+  }
+  let before: number | null = null;
+  if (beforeRaw !== undefined && beforeRaw !== "") {
+    const n = /^\d+$/.test(beforeRaw) ? Number(beforeRaw) : Number.NaN;
+    if (!Number.isSafeInteger(n)) {
+      throw badRequest("before must be a non-negative integer cursor (created_at in ms)");
+    }
+    before = n;
+  }
+  return { limit, before };
 }

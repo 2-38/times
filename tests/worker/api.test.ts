@@ -585,3 +585,42 @@ describe("CSRF protection, daily HMAC rate limiting, zero plaintext in D1/R2, qu
     expect(await testEnv.MEDIA.get(`acc/${accountId}/att/${attachmentId}/c/1`)).toBeNull();
   });
 });
+
+describe("GET /api/v1/items list query validation", () => {
+  async function list(cookie: string, query: string): Promise<Response> {
+    return SELF.fetch(`${ORIGIN}/api/v1/items${query}`, {
+      headers: { cookie, origin: ORIGIN, "x-times-request": "1", "cf-connecting-ip": "203.0.113.71" },
+    });
+  }
+
+  it("rejects malformed limit/before instead of silently returning the newest page (pagination loop guard)", async () => {
+    const { cookie } = await createSeededAccount();
+
+    for (const bad of [
+      "?before=abc",
+      "?before=-5",
+      "?before=1.5",
+      "?before=99999999999999999999",
+      "?limit=abc",
+      "?limit=0",
+      "?limit=-1",
+      "?limit=1.5",
+      "?limit=1e2",
+    ]) {
+      const res = await list(cookie, bad);
+      expect(res.status, bad).toBe(400);
+      const body = (await res.json()) as { error?: { code?: string } | string; code?: string };
+      expect(JSON.stringify(body), bad).toContain("BAD_REQUEST");
+    }
+  });
+
+  it("keeps accepting valid and absent/empty values (backward compatible)", async () => {
+    const { cookie } = await createSeededAccount();
+    for (const ok of ["", "?limit=1", "?limit=100", "?limit=500", "?before=0", "?before=1790000000000&limit=5", "?limit=", "?before="]) {
+      const res = await list(cookie, ok);
+      expect(res.status, ok).toBe(200);
+      const body = (await res.json()) as { items: unknown[] };
+      expect(Array.isArray(body.items), ok).toBe(true);
+    }
+  });
+});
