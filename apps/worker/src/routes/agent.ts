@@ -10,7 +10,6 @@ import { Hono } from "hono";
 
 import {
   ATTACHMENT_CHUNK_CIPHER_BYTES,
-  DEFAULT_LIST_LIMIT,
   KEY_BYTES,
   MAX_ITEM_BODY_CIPHER_BYTES,
   MAX_SINGLE_ATTACHMENT_CIPHER_BYTES,
@@ -59,6 +58,7 @@ import {
   base64UrlToBytes,
   constantTimeEqualBytes,
   nowMs,
+  parseListQuery,
   readBoundedBytes,
   readJson,
   sha256,
@@ -319,14 +319,13 @@ agentRoutes.get("/whoami", async (c) => {
 
 /** GET /api/agent/items — Lists opaque encrypted items (requires `times:read`). */
 agentRoutes.get("/items", async (c) => {
+  // Validate the query first so a malformed request never consumes a one-time Step-Up approval.
+  const { limit, before } = parseListQuery(c.req.query("limit"), c.req.query("before"));
+
   const res = await verifyAgentRequest(c, { requiredScope: "times:read" });
   if (!res.ok) return res.response;
 
-  const limitParam = Number(c.req.query("limit") ?? DEFAULT_LIST_LIMIT);
-  const beforeParam = c.req.query("before");
-  const before = beforeParam && /^\d+$/.test(beforeParam) ? Number(beforeParam) : null;
-
-  return c.json(await listAccountItems(c.env, res.auth.accountId, { limit: limitParam, before }));
+  return c.json(await listAccountItems(c.env, res.auth.accountId, { limit, before }));
 });
 
 /** GET /api/agent/items/:id — Fetches one opaque encrypted item (requires `times:read`). */

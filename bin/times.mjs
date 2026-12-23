@@ -685,7 +685,8 @@ async function cmdLatest(flags) {
 }
 
 async function cmdList(flags) {
-  const limit = Number.isInteger(flags.limit) ? flags.limit : 20;
+  // The server rejects non-positive limits (400), so keep the CLI within 1..100 like the agent path.
+  const limit = Number.isInteger(flags.limit) ? Math.max(1, Math.min(100, flags.limit)) : 20;
   const auth = await resolveAuthMode(flags);
   let decrypted;
 

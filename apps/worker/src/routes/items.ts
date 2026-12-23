@@ -38,6 +38,7 @@ import {
   base64UrlToBytes,
   bytesToBase64Url,
   nowMs,
+  parseListQuery,
   readBoundedBytes,
   readJson,
   toArrayBuffer,
@@ -605,11 +606,9 @@ itemRoutes.get("/items", async (c) => {
   requireActiveScope(auth);
   await touchSession(c.env, auth);
 
-  const limitParam = Number(c.req.query("limit") ?? DEFAULT_LIST_LIMIT);
-  const beforeParam = c.req.query("before");
-  const before = beforeParam && /^\d+$/.test(beforeParam) ? Number(beforeParam) : null;
+  const { limit, before } = parseListQuery(c.req.query("limit"), c.req.query("before"));
 
-  return c.json(await listAccountItems(c.env, auth.accountId, { limit: limitParam, before }));
+  return c.json(await listAccountItems(c.env, auth.accountId, { limit, before }));
 });
 
 /** GET /api/v1/items/:id */
