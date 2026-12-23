@@ -225,6 +225,7 @@ const TOOLS = [
 ];
 
 function sendMessage(msg) {
+  if (msg.id === undefined) return;
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
@@ -246,6 +247,14 @@ function toolErr(id, error) {
       content: [{ type: "text", text: JSON.stringify({ error: message }) }],
     },
   });
+}
+
+function parseBoundedInt(value, fallback, min, max, fieldName) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${fieldName} must be an integer between ${min} and ${max}`);
+  }
+  return value;
 }
 
 function defaultVerifyOptions() {
@@ -286,8 +295,8 @@ async function handleToolCall(id, name, args) {
         agentName: args.agentName,
         scopes: args.scopes,
         stepUpScopes: args.stepUpScopes,
-        maxDepth: args.maxDepth,
-        ttlSeconds: args.ttlSeconds,
+        maxDepth: parseBoundedInt(args.maxDepth, undefined, 0, 4, "maxDepth"),
+        ttlSeconds: parseBoundedInt(args.ttlSeconds, undefined, 300, 7776000, "ttlSeconds"),
         verifyOptions,
       });
       toolOk(id, {
@@ -304,7 +313,7 @@ async function handleToolCall(id, name, args) {
       }
       const res = await completeAgentPairing({
         delegationId: args.delegationId,
-        waitSeconds: Math.min(30, Math.max(0, Number(args.waitSeconds ?? 0))),
+        waitSeconds: parseBoundedInt(args.waitSeconds, 0, 0, 30, "waitSeconds"),
         credentialsPath: args.credentialsPath,
         verifyOptions,
       });
@@ -314,8 +323,8 @@ async function handleToolCall(id, name, args) {
 
     if (name === "times_list") {
       const res = await listAgentItems({
-        limit: args.limit,
-        before: args.before,
+        limit: parseBoundedInt(args.limit, 20, 1, 100, "limit"),
+        before: parseBoundedInt(args.before, undefined, 0, Number.MAX_SAFE_INTEGER, "before"),
         credentialsPath: args.credentialsPath,
         verifyOptions,
       });
@@ -326,8 +335,8 @@ async function handleToolCall(id, name, args) {
     if (name === "times_search") {
       const res = await searchAgentItems({
         query: args.query,
-        limit: args.limit,
-        maxScan: args.maxScan,
+        limit: parseBoundedInt(args.limit, 20, 1, 100, "limit"),
+        maxScan: parseBoundedInt(args.maxScan, 200, 1, 500, "maxScan"),
         credentialsPath: args.credentialsPath,
         verifyOptions,
       });
@@ -340,7 +349,7 @@ async function handleToolCall(id, name, args) {
         itemId: args.itemId,
         outputDir: args.outputDir,
         attachmentId: args.attachmentId,
-        attachmentIndex: args.attachmentIndex,
+        attachmentIndex: parseBoundedInt(args.attachmentIndex, 0, 0, 1000, "attachmentIndex"),
         credentialsPath: args.credentialsPath,
         verifyOptions,
       });
@@ -363,7 +372,7 @@ async function handleToolCall(id, name, args) {
       const res = await deleteAgentItem({
         itemId: args.itemId,
         approvalId: args.approvalId,
-        waitSeconds: Math.min(30, Math.max(0, Number(args.waitSeconds ?? 0))),
+        waitSeconds: parseBoundedInt(args.waitSeconds, 0, 0, 30, "waitSeconds"),
         credentialsPath: args.credentialsPath,
         verifyOptions,
       });
@@ -375,8 +384,8 @@ async function handleToolCall(id, name, args) {
       const res = await attenuateAgentMandate({
         scopes: args.scopes,
         stepUpScopes: args.stepUpScopes,
-        ttlSeconds: args.ttlSeconds,
-        maxDepth: args.maxDepth,
+        ttlSeconds: parseBoundedInt(args.ttlSeconds, undefined, 60, 7776000, "ttlSeconds"),
+        maxDepth: parseBoundedInt(args.maxDepth, undefined, 0, 4, "maxDepth"),
         agentName: args.agentName,
         outputCredentialsPath: args.outputCredentialsPath,
         credentialsPath: args.credentialsPath,
@@ -406,7 +415,38 @@ rl.on("line", async (line) => {
     sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
     return;
   }
-  const { id, method, params = {} } = req;
+  if (!req || typeof req !== "object" || Array.isArray(req)) {
+    sendMessage({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request" },
+    });
+    return;
+  }
+  const { id, method } = req;
+  const rawParams = req.params;
+  if (typeof method !== "string" || !method) {
+    sendMessage({
+      jsonrpc: "2.0",
+      id: id === undefined ? null : id,
+      error: { code: -32600, message: "Invalid Request" },
+    });
+    return;
+  }
+  if (
+    rawParams !== undefined &&
+    (rawParams === null || typeof rawParams !== "object" || Array.isArray(rawParams))
+  ) {
+    if (id !== undefined) {
+      sendMessage({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params" },
+      });
+    }
+    return;
+  }
+  const params = rawParams ?? {};
   if (method === "notifications/initialized") return;
   if (method === "ping") {
     sendMessage({ jsonrpc: "2.0", id, result: {} });
@@ -509,7 +549,19 @@ rl.on("line", async (line) => {
     return;
   }
   if (method === "tools/call") {
-    await handleToolCall(id, params.name, params.arguments ?? {});
+    const rawArgs = params.arguments;
+    if (
+      rawArgs !== undefined &&
+      (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))
+    ) {
+      sendMessage({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: arguments must be an object" },
+      });
+      return;
+    }
+    await handleToolCall(id, params.name, rawArgs ?? {});
     return;
   }
   if (id !== undefined) {

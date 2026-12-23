@@ -32,11 +32,13 @@ import {
   attenuateAgentMandate,
   completeAgentPairing,
   concat,
+  concatArray,
   configDir,
   decryptItemDto,
   defaultAgentCredentialsPath,
   deleteAgentItem,
   deriveAttachmentKey,
+  downloadAndDecryptAttachment,
   encode,
   fromBase64Url,
   getAgentAttachment,
@@ -48,6 +50,7 @@ import {
   listAgentItems,
   loadAgentCredentials,
   postAgentItem,
+  safeWriteAttachmentOutput,
   searchAgentItems,
   sha256Bytes,
   startAgentPairing,
@@ -136,7 +139,7 @@ async function readStdinIfPiped() {
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
   }
-  return decoder.decode(concat(...chunks));
+  return decoder.decode(concatArray(chunks));
 }
 
 /* ------------------------------------------------------------------ */
@@ -786,21 +789,25 @@ async function cmdGet(positional, flags) {
   if (flags.out) {
     const idx = Number.isInteger(flags.index) ? flags.index : 0;
     const att = item.attachments[idx];
-    if (!att) throw new Error(`No attachment at index ${idx}`);
+    if (!att) {
+      item.dek.fill(0);
+      throw new Error(`No attachment at index ${idx}`);
+    }
     const ctx = {
       origin: creds.origin,
       accountId: creds.accountId,
       itemId: item.id,
       version: item.formatVersion,
     };
-    const attKey = await deriveAttachmentKey(item.dek, ctx, att.attachmentId);
+    let attKey = null;
     let plain;
-    if (att.chunkCount && att.chunkCount > 0) {
-      const noncePrefix = fromBase64Url(att.nonce);
-      const chunks = [];
-      for (let i = 0; i < att.chunkCount; i++) {
-        const attRes = await fetch(
-          `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}/chunks/${i}`,
+    try {
+      attKey = await deriveAttachmentKey(item.dek, ctx, att.attachmentId);
+      plain = await downloadAndDecryptAttachment(att, attKey, ctx, ({ chunked, chunkIndex }) =>
+        fetch(
+          chunked
+            ? `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}/chunks/${chunkIndex}`
+            : `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}`,
           {
             method: "GET",
             redirect: "error",
@@ -810,55 +817,18 @@ async function cmdGet(positional, flags) {
             },
             signal: AbortSignal.timeout(60_000),
           },
-        );
-        if (!attRes.ok) {
-          throw new Error(`Attachment chunk ${i} download failed (HTTP ${attRes.status})`);
-        }
-        const chunkCipher = new Uint8Array(await attRes.arrayBuffer());
-        const chunkPlainBytes = chunkCipher.byteLength - TAG_BYTES;
-        chunks.push(
-          await aesGcmDecrypt(
-            attKey,
-            attachmentChunkNonce(noncePrefix, i),
-            chunkCipher,
-            attachmentChunkAad(
-              ctx,
-              att.attachmentId,
-              i,
-              att.chunkCount,
-              att.plainBytes,
-              chunkPlainBytes,
-            ),
-          ),
-        );
-      }
-      plain = concat(...chunks);
-    } else {
-      const attRes = await fetch(
-        `${creds.origin}/api/v1/attachments/${encodeURIComponent(att.attachmentId)}`,
-        {
-          method: "GET",
-          redirect: "error",
-          headers: {
-            authorization: `Bearer ${creds.token}`,
-            "user-agent": "times-cli/0.2.0",
-          },
-          signal: AbortSignal.timeout(60_000),
-        },
+        ),
       );
-      if (!attRes.ok) throw new Error(`Attachment download failed (HTTP ${attRes.status})`);
-      const cipher = new Uint8Array(await attRes.arrayBuffer());
-      plain = await aesGcmDecrypt(
-        attKey,
-        fromBase64Url(att.nonce),
-        cipher,
-        itemAad(ctx, "attachment", att.attachmentId),
-      );
+    } finally {
+      item.dek.fill(0);
+      attKey?.fill(0);
     }
-    await fs.writeFile(flags.out, plain);
-    process.stdout.write(`Wrote ${plain.byteLength} bytes to ${flags.out}\n`);
+    const saved = await safeWriteAttachmentOutput(flags.out, att.name, plain);
+    process.stdout.write(`Wrote ${plain.byteLength} bytes to ${saved.savedPath}\n`);
     return;
   }
+
+  item.dek.fill(0);
 
   if (item.text.length > 0) {
     process.stdout.write(item.text.endsWith("\n") ? item.text : `${item.text}\n`);
