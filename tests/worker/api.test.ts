@@ -606,6 +606,7 @@ describe("GET /api/v1/items list query validation", () => {
       "?limit=-1",
       "?limit=1.5",
       "?limit=1e2",
+      "?limit=",
     ]) {
       const res = await list(cookie, bad);
       expect(res.status, bad).toBe(400);
@@ -616,11 +617,24 @@ describe("GET /api/v1/items list query validation", () => {
 
   it("keeps accepting valid and absent/empty values (backward compatible)", async () => {
     const { cookie } = await createSeededAccount();
-    for (const ok of ["", "?limit=1", "?limit=100", "?limit=500", "?before=0", "?before=1790000000000&limit=5", "?limit=", "?before="]) {
+    for (const ok of ["", "?limit=1", "?limit=100", "?limit=500", "?before=0", "?before=1790000000000&limit=5", "?before="]) {
       const res = await list(cookie, ok);
       expect(res.status, ok).toBe(200);
       const body = (await res.json()) as { items: unknown[] };
       expect(Array.isArray(body.items), ok).toBe(true);
     }
+  });
+
+  it("validates the agent list query before touching Passgrant verification (no approval consumed)", async () => {
+    // No credentials at all: a malformed query must fail with 400 before auth/Step-Up handling,
+    // while a well-formed query still reaches verification and is refused as unauthenticated.
+    const bad = await SELF.fetch(`${ORIGIN}/api/agent/items?before=abc`, {
+      headers: { "cf-connecting-ip": "203.0.113.72" },
+    });
+    expect(bad.status).toBe(400);
+    const good = await SELF.fetch(`${ORIGIN}/api/agent/items?limit=5`, {
+      headers: { "cf-connecting-ip": "203.0.113.72" },
+    });
+    expect([401, 403, 428]).toContain(good.status);
   });
 });

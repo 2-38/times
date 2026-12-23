@@ -4,9 +4,9 @@ import { ApiError } from "../../apps/worker/src/errors.ts";
 import { parseListQuery } from "../../apps/worker/src/util.ts";
 
 describe("parseListQuery", () => {
-  it("defaults when absent or empty and clamps oversized limits", () => {
+  it("defaults when absent (empty before = absent) and clamps oversized limits", () => {
     expect(parseListQuery(undefined, undefined)).toEqual({ limit: DEFAULT_LIST_LIMIT, before: null });
-    expect(parseListQuery("", "")).toEqual({ limit: DEFAULT_LIST_LIMIT, before: null });
+    expect(parseListQuery(undefined, "")).toEqual({ limit: DEFAULT_LIST_LIMIT, before: null });
     expect(parseListQuery("1", "0")).toEqual({ limit: 1, before: 0 });
     expect(parseListQuery("100000", undefined).limit).toBe(MAX_LIST_LIMIT);
     expect(parseListQuery("25", "1790000000000")).toEqual({ limit: 25, before: 1790000000000 });
@@ -14,6 +14,7 @@ describe("parseListQuery", () => {
 
   it("throws a 400 ApiError for malformed values", () => {
     for (const [limit, before] of [
+      ["", undefined],
       ["0", undefined],
       ["-1", undefined],
       ["abc", undefined],

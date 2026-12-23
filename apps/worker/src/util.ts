@@ -133,8 +133,9 @@ export function normalizeUserCode(input: string): string {
 
 /**
  * Strictly parses the `limit` / `before` query parameters of the item list endpoints.
- * Absent or empty values fall back to the defaults (no cursor / default page size);
- * anything else must be a canonical decimal integer. A malformed cursor used to be ignored
+ * Absent values fall back to the defaults (no cursor / default page size) and an empty
+ * `before` is treated as absent (unchanged); anything else, including an empty `limit`
+ * (previously coerced to 1 via `Number("")`), must be a canonical decimal integer. A malformed cursor used to be ignored
  * silently, which made clients restart from the newest page and loop forever.
  * `limit` above the server maximum is still clamped for backward compatibility.
  */
@@ -143,7 +144,7 @@ export function parseListQuery(
   beforeRaw: string | undefined,
 ): { limit: number; before: number | null } {
   let limit = DEFAULT_LIST_LIMIT;
-  if (limitRaw !== undefined && limitRaw !== "") {
+  if (limitRaw !== undefined) {
     const n = /^\d+$/.test(limitRaw) ? Number(limitRaw) : Number.NaN;
     if (!Number.isSafeInteger(n) || n < 1) {
       throw badRequest("limit must be a positive integer");

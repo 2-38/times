@@ -319,10 +319,11 @@ agentRoutes.get("/whoami", async (c) => {
 
 /** GET /api/agent/items — Lists opaque encrypted items (requires `times:read`). */
 agentRoutes.get("/items", async (c) => {
+  // Validate the query first so a malformed request never consumes a one-time Step-Up approval.
+  const { limit, before } = parseListQuery(c.req.query("limit"), c.req.query("before"));
+
   const res = await verifyAgentRequest(c, { requiredScope: "times:read" });
   if (!res.ok) return res.response;
-
-  const { limit, before } = parseListQuery(c.req.query("limit"), c.req.query("before"));
 
   return c.json(await listAccountItems(c.env, res.auth.accountId, { limit, before }));
 });
